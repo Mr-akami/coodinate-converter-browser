@@ -1,9 +1,11 @@
 /*
  * The transform and preload flow, owned by the worker.
  *
- * Order matters here: which grids the operation needs, which of those the
- * Data Origin ships, when the strict check runs and when PROJ's caches are
- * invalidated together decide what the browser suite observes.
+ * PROJ knows which operation it would run at each point if every grid the Data
+ * Origin ships were on disk (see setGridCatalog). The flow asks it which grids
+ * are missing for that, fetches them, and asks again until nothing it can
+ * supply is missing. A batch crossing regions therefore gets every region's
+ * grids, not only the first point's.
  *
  * Refusing is the default. A caller that asks for a transform and gets a
  * number back should be able to trust it, and a ballpark result can be tens of
@@ -12,15 +14,11 @@
  */
 
 import { MissingGridError } from '../errors.js';
-import { createLru } from './lru.js';
 import type {
-  Coordinate, CrsInfo, CrsKinds, EnumeratedGrid, GridProvider, GridRef,
-  Manifest, OperationInfo, PairSpec, ProjModule,
+  Coordinate, CrsInfo, CrsKinds, EnumeratedGrid, GridProvider, Manifest,
+  OperationInfo, PairSpec, ProjModule,
 } from '../types.js';
 
-// One entry per (CRS pair, 1 degree cell). Bounded so a long session cannot
-// grow it without limit; large enough to keep neighbouring points cache-hot.
-const PREPARE_CACHE_CAPACITY = 64;
 const PRELOAD_BATCH_SIZE = 6;
 
 function basenameOf(path: string | undefined): string {
@@ -67,7 +65,6 @@ export interface TransformFlow {
   listCrs(request: {
     lon: number; lat: number; kinds?: CrsKinds; authorities?: string[] | null;
   }): CrsInfo[];
-  clearPrepareCache(): void;
 }
 
 export function createTransformFlow({ projModule, gridProvider, manifest }: {
@@ -75,186 +72,99 @@ export function createTransformFlow({ projModule, gridProvider, manifest }: {
   gridProvider: GridProvider;
   manifest: Manifest;
 }): TransformFlow {
-  const preparedGridSets = createLru<string, GridRef[]>(PREPARE_CACHE_CAPACITY);
-  // Once a pair is known to have an instantiable non-ballpark operation with
-  // the mounted grids, repeat calls skip the check until grids change.
-  const strictCheckedOk = new Set<string>();
   // Node reading a local directory has no Manifest: every grid PROJ knows
   // counts there, and what is missing is permanent.
   const catalog = Object.keys(manifest.grids ?? {});
   if (catalog.length > 0) projModule.setGridCatalog(catalog);
 
-  function refreshMounts(): void {
-    projModule.refreshAfterGridWrite();
-    strictCheckedOk.clear();
-  }
+  /**
+   * Fetch the grids `missing` names. False when none of them can be supplied,
+   * so asking PROJ again would change nothing.
+   */
+  async function fetchMissing(
+    missing: MissingGridError, strict: boolean, signal?: AbortSignal,
+  ): Promise<boolean> {
+    const names = (missing.missingGrids ?? [])
+      .map((grid) => grid.fullName)
+      .filter((name) => manifest.grids[name] && !gridProvider.isMounted(name));
 
-  function prepareGridSet(
-    src: string, dst: string, x: number, y: number, strict: boolean,
-  ): GridRef[] {
-    /*
-     * The cache key carries a coarse coordinate cell because PROJ picks a
-     * different regional operation per point (NAD27 to WGS84 needs HPGN-NY in
-     * the northeast and HPGN-CS in California). The cell only decides how
-     * often grids are re-enumerated; PROJ still picks the operation per point.
-     */
-    const cell = (Number.isFinite(x) && Number.isFinite(y))
-      ? `${Math.floor(x)}|${Math.floor(y)}`
-      : 'nan';
-    const key = `${src}|${dst}|${cell}`;
-    const cached = preparedGridSets.get(key);
-    if (cached) return cached;
-
-    let enumerated: EnumeratedGrid[];
-    try {
-      enumerated = projModule.gridsNeeded(src, dst, x, y, 0);
-    } catch (err) {
-      // Ballpark-only pairs and CRS resolution failures still go to
-      // pw_transform, which decides; strict mode keeps the classified error.
-      if (strict && err instanceof MissingGridError) throw err;
-      enumerated = [];
+    let fetched = 0;
+    for (const name of names) {
+      try {
+        await gridProvider.ensureGrid(name, { signal });
+        fetched += 1;
+      } catch (err) {
+        // Default mode keeps cs2cs behaviour: PROJ falls back without the grid.
+        if (strict) throw err;
+      }
     }
-
-    const grids = enumerated.map((grid) => ({
-      shortName: grid.shortName || '',
-      fullName: resolveGridName(grid),
-      url: grid.url || '',
-    }));
-    preparedGridSets.set(key, grids);
-    return grids;
-  }
-
-  function followUpGrids(
-    src: string, dst: string, x: number, y: number, missing: GridRef[],
-  ): GridRef[] {
-    let enumerated: EnumeratedGrid[];
-    try {
-      enumerated = projModule.gridsNeeded(src, dst, x, y, 1);
-    } catch {
-      // This second enumeration only widens what we can fetch; without it the
-      // transform still runs with whatever is mounted.
-      return [];
-    }
-
-    const extra: GridRef[] = [];
-    for (const grid of enumerated) {
-      const name = resolveGridName(grid);
-      if (!name || !manifest.grids[name] || gridProvider.isMounted(name)) continue;
-      if (missing.some((entry) => entry.fullName === name)) continue;
-      if (extra.some((entry) => entry.fullName === name)) continue;
-      extra.push({ shortName: name, fullName: name, url: '' });
-    }
-    return extra;
+    if (fetched > 0) projModule.refreshAfterGridWrite();
+    return fetched > 0;
   }
 
   /*
-   * Why a strict transform cannot be answered.
-   *
    * "A grid is missing" and "a grid is missing and you cannot get it" are
-   * different problems with different fixes — retry the fetch, or add the file
-   * to the Data Origin — so the error says which. Node, reading a local
-   * directory, has no Manifest and therefore nothing it could obtain, so
-   * anything missing there is permanent by definition.
+   * different problems with different fixes, retry the fetch or add the file
+   * to the Data Origin, so the error says which. Node, reading a local
+   * directory, has no Manifest, so anything missing there is permanent.
    */
-  function verifyStrictOperation(src: string, dst: string, x: number, y: number): void {
-    const pairKey = `${src}|${dst}`;
-    if (strictCheckedOk.has(pairKey)) return;
-
-    if (projModule.strictCheck(src, dst, x, y) === 1) {
-      strictCheckedOk.add(pairKey);
-      return;
+  function describeRefusal(err: MissingGridError, src: string, dst: string): MissingGridError {
+    if (err.reason === 'ballpark_only') {
+      return new MissingGridError(`no accurate operation exists from ${src} to ${dst}`, {
+        reason: 'ballpark_only', missingGrids: [],
+      });
     }
-
-    const missing = projModule
-      .gridsNeeded(src, dst, x, y, 0)
-      .filter((grid) => !grid.available && grid.fullName)
-      .map((grid) => ({
-        shortName: grid.shortName,
-        fullName: grid.fullName,
-        url: grid.url,
-        obtainable: Boolean(manifest.grids[grid.fullName]),
-      }));
-
-    if (missing.length === 0) {
-      throw new MissingGridError(
-        `no accurate operation exists from ${src} to ${dst}`,
-        { reason: 'ballpark_only', missingGrids: [] },
-      );
-    }
-
-    const names = missing.map((grid) => grid.fullName).join(', ');
-    const anyObtainable = missing.some((grid) => grid.obtainable);
-    throw new MissingGridError(
-      anyObtainable
+    const missingGrids = (err.missingGrids ?? []).map((grid) => ({
+      ...grid, obtainable: Boolean(manifest.grids[grid.fullName]),
+    }));
+    const names = missingGrids.map((grid) => grid.fullName).join(', ');
+    return new MissingGridError(
+      missingGrids.some((grid) => grid.obtainable)
         ? `missing grid(s): ${names}`
         : `missing grid(s) the data origin does not carry: ${names}`,
-      { reason: 'missing_grid', missingGrids: missing },
+      { reason: err.reason, missingGrids, point: err.point },
     );
   }
 
   /*
-   * Fetch whatever the operation needs, then transform. Shared by transform
-   * and transformMany so both see the same grids; the only difference is how
-   * many points come back.
+   * Fetch what the points need, then run. Strict finds out by running, since
+   * the module refuses with the grids it lacks; ballpark never refuses, so it
+   * has to ask first or it would quietly approximate with a grid it could have
+   * fetched.
    */
-  async function ensureGridsFor({ src, dst, x, y, allowBallpark, signal }: {
-    src: string; dst: string; x: number; y: number;
-    allowBallpark?: boolean; signal?: AbortSignal;
-  }): Promise<void> {
-    const strict = !allowBallpark;
-    const grids = prepareGridSet(src, dst, x, y, strict);
-    const missing = grids.filter(
-      (grid) => grid.fullName && !gridProvider.isMounted(grid.fullName),
-    );
-
-    const unshippable = missing.filter((grid) => !manifest.grids[grid.fullName]);
-    if (unshippable.length > 0 && !strict) {
-      missing.push(...followUpGrids(src, dst, x, y, missing));
-    }
-
-    if (missing.length > 0) {
-      const notInManifest = missing.filter((grid) => !manifest.grids[grid.fullName]);
-      if (notInManifest.length > 0 && strict) {
-        throw new MissingGridError(
-          `grid(s) not in manifest: ${notInManifest.map((grid) => grid.fullName).join(', ')}`,
-          { reason: 'missing_grid', missingGrids: notInManifest },
-        );
+  async function withGrids<T>({ src, dst, xyz, allowBallpark, signal, run }: {
+    src: string; dst: string; xyz: Float64Array;
+    allowBallpark: boolean; signal?: AbortSignal; run: () => T;
+  }): Promise<T> {
+    if (allowBallpark) {
+      if (catalog.length === 0) return run();
+      let missing = projModule.missingGrids(src, dst, xyz);
+      while (missing && (await fetchMissing(missing, false, signal))) {
+        missing = projModule.missingGrids(src, dst, xyz);
       }
-
-      let ensured = 0;
-      for (const grid of missing.filter((entry) => manifest.grids[entry.fullName])) {
-        try {
-          await gridProvider.ensureGrid(grid.fullName, { signal });
-          ensured += 1;
-        } catch (err) {
-          // Default mode keeps cs2cs behaviour and lets pw_transform fall back.
-          if (strict) throw err;
-        }
-      }
-      if (ensured > 0) refreshMounts();
+      return run();
     }
-
-    if (strict) verifyStrictOperation(src, dst, x, y);
+    while (true) {
+      try {
+        return run();
+      } catch (err) {
+        if (!(err instanceof MissingGridError)) throw err;
+        if (!(await fetchMissing(err, true, signal))) throw describeRefusal(err, src, dst);
+      }
+    }
   }
 
-  async function transform({ src, dst, x, y, z, allowBallpark = false, signal }: {
+  function transform({ src, dst, x, y, z, allowBallpark = false, signal }: {
     src: string; dst: string; x: number; y: number; z: number;
     allowBallpark?: boolean; signal?: AbortSignal;
   }): Promise<Coordinate> {
-    await ensureGridsFor({ src, dst, x, y, allowBallpark, signal });
-    return projModule.transform(src, dst, x, y, z, allowBallpark);
+    return withGrids({
+      src, dst, xyz: Float64Array.of(x, y, z), allowBallpark, signal,
+      run: () => projModule.transform(src, dst, x, y, z, allowBallpark),
+    });
   }
 
-  /**
-   * Many points in one call. Grids are resolved from the first point, which is
-   * what makes this worth having: one enumeration and one round trip for the
-   * whole array instead of one per point. PROJ still picks the operation per
-   * point inside pw_transform_many, so a long array crossing regions is
-   * transformed correctly; only the grid pre-fetch is decided up front, and a
-   * point needing a grid the first point did not is reported rather than
-   * silently downgraded.
-   *
-   */
+  /** Many points in one call; `xyz` is written in place once all succeed. */
   async function transformMany({ src, dst, xyz, allowBallpark = false, signal }: {
     src: string; dst: string; xyz: Float64Array;
     allowBallpark?: boolean; signal?: AbortSignal;
@@ -265,12 +175,10 @@ export function createTransformFlow({ projModule, gridProvider, manifest }: {
     if (xyz.length % 3 !== 0) {
       throw new RangeError('transformMany: xyz length must be a multiple of 3');
     }
-    if (xyz.length > 0) {
-      await ensureGridsFor({
-        src, dst, x: xyz[0], y: xyz[1], allowBallpark, signal,
-      });
-    }
-    return projModule.transformMany(src, dst, xyz, allowBallpark);
+    return withGrids({
+      src, dst, xyz, allowBallpark, signal,
+      run: () => projModule.transformMany(src, dst, xyz, allowBallpark),
+    });
   }
 
   async function describe({ src, dst, x = NaN, y = NaN, allowBallpark = true, signal }: {
@@ -280,8 +188,11 @@ export function createTransformFlow({ projModule, gridProvider, manifest }: {
     // Describing is a question, not a transform, so it fetches grids first:
     // otherwise it would report the operation available before the fetch and
     // a caller would act on a stale answer.
-    await ensureGridsFor({ src, dst, x, y, allowBallpark: true, signal });
-    return projModule.describe(src, dst, x, y, allowBallpark);
+    const point = Number.isFinite(x) && Number.isFinite(y) ? [x, y, 0] : [];
+    return withGrids({
+      src, dst, xyz: Float64Array.from(point), allowBallpark: true, signal,
+      run: () => projModule.describe(src, dst, x, y, allowBallpark),
+    });
   }
 
   function resolvePreloadNames(spec: 'all' | PairSpec[]): string[] {
@@ -295,7 +206,7 @@ export function createTransformFlow({ projModule, gridProvider, manifest }: {
       // A pair without a point asks PROJ for the grids of the operation it
       // would pick with no coordinate to go on; NaN is how the C side says so.
       const enumerated = projModule.gridsNeeded(
-        pair.src, pair.dst, pair.x ?? NaN, pair.y ?? NaN, 0,
+        pair.src, pair.dst, pair.x ?? NaN, pair.y ?? NaN,
       );
       for (const grid of enumerated) {
         const name = resolveGridName(grid);
@@ -327,7 +238,7 @@ export function createTransformFlow({ projModule, gridProvider, manifest }: {
       done += batch.length;
       if (onProgress) onProgress({ done, total });
     }
-    refreshMounts();
+    projModule.refreshAfterGridWrite();
     return { fetched: done };
   }
 
@@ -358,9 +269,5 @@ export function createTransformFlow({ projModule, gridProvider, manifest }: {
     });
   }
 
-  function clearPrepareCache(): void {
-    preparedGridSets.clear();
-  }
-
-  return { transform, transformMany, describe, listCrs, preloadGrids, clearPrepareCache };
+  return { transform, transformMany, describe, listCrs, preloadGrids };
 }

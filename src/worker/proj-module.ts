@@ -72,7 +72,7 @@ export async function createProjModule({
   return {
     fs: Module.FS,
 
-    gridsNeeded(src: string, dst: string, x: number, y: number, discardMissing: number): EnumeratedGrid[] {
+    gridsNeeded(src: string, dst: string, x: number, y: number): EnumeratedGrid[] {
       const statusPtr = Module._malloc(4);
       if (!statusPtr) throw new Error('malloc failed');
       let jsonPtr = 0;
@@ -80,8 +80,8 @@ export async function createProjModule({
         jsonPtr = Module.ccall(
           'pw_grids_needed',
           'number',
-          ['string', 'string', 'number', 'number', 'number', 'number'],
-          [src, dst, coordinate(x), coordinate(y), discardMissing ? 1 : 0, statusPtr],
+          ['string', 'string', 'number', 'number', 'number'],
+          [src, dst, coordinate(x), coordinate(y), statusPtr],
         );
         const status = Module.HEAP32[statusPtr >> 2];
         if (status === GRIDS_NEEDED_BALLPARK_ONLY) {
@@ -104,13 +104,21 @@ export async function createProjModule({
       if (status !== 0) throw new Error(`pw_set_grid_catalog failed: ${status}`);
     },
 
-    strictCheck(src: string, dst: string, x: number, y: number): number {
-      return Module.ccall(
-        'pw_strict_check',
-        'number',
-        ['string', 'string', 'number', 'number'],
-        [src, dst, coordinate(x), coordinate(y)],
-      );
+    missingGrids(src: string, dst: string, xyz: Float64Array): MissingGridError | null {
+      const count = Math.floor(xyz.length / 3);
+      const ptr = count > 0 ? Module._malloc(count * 24) : 0;
+      if (count > 0 && !ptr) throw new Error('malloc failed');
+      try {
+        if (count > 0) Module.HEAPF64.set(xyz.subarray(0, count * 3), ptr >> 3);
+        const status = Module.ccall(
+          'pw_missing_grids', 'number', ['string', 'string', 'number', 'number'], [src, dst, ptr, count],
+        );
+        // Any other status is the transform's to report: ballpark mode may
+        // still have an answer.
+        return status === TRANSFORM_MISSING_GRID ? missingGridError(src, dst) : null;
+      } finally {
+        if (ptr) Module._free(ptr);
+      }
     },
 
     transform(src: string, dst: string, x: number, y: number, z: number, allowBallpark = true): Coordinate {

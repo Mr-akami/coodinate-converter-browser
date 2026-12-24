@@ -126,11 +126,6 @@ async function handlePreloadGrids(message: any, signal?: AbortSignal) {
   return { type: 'preloaded', fetched: result.fetched };
 }
 
-function handleClearPrepareCache() {
-  requireFlow().clearPrepareCache();
-  return { type: 'prepareCacheCleared' };
-}
-
 function route(message: any, signal?: AbortSignal): Promise<any> | any {
   switch (message.type) {
     case 'init':
@@ -145,8 +140,6 @@ function route(message: any, signal?: AbortSignal): Promise<any> | any {
       return handleListCrs(message);
     case 'preloadGrids':
       return handlePreloadGrids(message, signal);
-    case 'clearPrepareCache':
-      return handleClearPrepareCache();
     default:
       throw new Error(`unknown message type: ${message.type}`);
   }

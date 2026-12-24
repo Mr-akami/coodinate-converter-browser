@@ -1,13 +1,10 @@
 /*
- * CT-FLOW — the observable meaning of strict and default transforms.
- * Source: order.md "Baseline to preserve" (the browser suite result depends on
- * this order) and the plan's CT-FLOW row, whose evidence is a unit test with a
- * fake projModule / gridProvider.
+ * CT-FLOW — the observable meaning of strict and default transforms: which
+ * grids get fetched, what comes back, and what is refused.
  *
- * Default mode matches cs2cs: when the best operation needs a grid the Data
- * Origin does not ship, the flow asks again for the grids the operation PROJ
- * will actually use, fetches what it can, suppresses fetch failures and lets
- * pw_transform fall back. Strict mode refuses instead.
+ * The fake module stands in for PROJ with a catalog: it knows which grids each
+ * point wants, sees a mounted grid only after a refresh, refuses in strict mode
+ * while one is missing, and approximates in ballpark mode.
  */
 
 import { describe, expect, it } from 'vitest';
@@ -15,346 +12,269 @@ import { describe, expect, it } from 'vitest';
 import { MissingGridError } from '../../src/errors.js';
 import { createTransformFlow } from '../../src/worker/transform-flow.js';
 
-interface RawGrid {
-  shortName: string;
-  fullName: string;
-  url: string;
-  available: number;
-}
-
-/** A grid as PROJ reports it: on disk unless `available: 0`. */
-function rawGrid(name: string, overrides: Partial<RawGrid> = {}): RawGrid {
-  return {
-    shortName: name.replace(/\.[^.]+$/, ''),
-    fullName: `/proj-data/${name}`,
-    url: `https://data.test/${name}`,
-    available: 1,
-    ...overrides,
-  };
-}
-
-/** A grid PROJ wants but cannot open: fullName is empty, url still names it. */
-function unavailableGrid(name: string): RawGrid {
-  return rawGrid(name, { fullName: '', available: 0 });
-}
-
 interface HarnessOptions {
-  enumerate?: (discardMissing: number) => RawGrid[];
-  strictCheck?: () => number;
+  /** Grids the accurate operation wants at a point, or null when none exists. */
+  wants?: (x: number) => string[] | null;
   manifestGrids?: string[];
   failingGrids?: string[];
-  mountedGrids?: string[];
 }
 
-function harness(options: HarnessOptions = {}) {
-  const {
-    enumerate = () => [],
-    strictCheck = () => 1,
-    manifestGrids = [],
-    failingGrids = [],
-    mountedGrids = [],
-  } = options;
+const ACCURATE = 1;
+const APPROXIMATE = 2;
 
-  const log: string[] = [];
-  const mounted = new Set<string>(mountedGrids);
-  const ensureSignals: Array<AbortSignal | undefined> = [];
+function harness(options: HarnessOptions = {}) {
+  const { wants = () => [], manifestGrids = [], failingGrids = [] } = options;
+
+  const mounted = new Set<string>();
+  let visible = new Set<string>();
+  const fetched: string[] = [];
+  const signals: Array<AbortSignal | undefined> = [];
+  let refreshes = 0;
+
+  const refusalAt = (x: number, y: number): MissingGridError | null => {
+    const grids = wants(x);
+    if (grids === null) return new MissingGridError('ballpark only', { reason: 'ballpark_only' });
+    const missing = grids.filter((name) => !visible.has(name));
+    if (missing.length === 0) return null;
+    return new MissingGridError('missing', {
+      reason: 'missing_grid',
+      missingGrids: missing.map((name) => ({ shortName: name, fullName: name, url: '' })),
+      point: { x, y },
+    });
+  };
+  const run = (x: number, y: number, allowBallpark: boolean): number => {
+    const refusal = refusalAt(x, y);
+    if (refusal && !allowBallpark) throw refusal;
+    return refusal ? APPROXIMATE : ACCURATE;
+  };
 
   const projModule = {
-    gridsNeeded(src: string, dst: string, x: number, y: number, discardMissing: number) {
-      log.push(`gridsNeeded:${discardMissing}:${src}|${dst}|${x}|${y}`);
-      return enumerate(discardMissing);
-    },
     setGridCatalog() {},
-    strictCheck(src: string, dst: string) {
-      log.push(`strictCheck:${src}|${dst}`);
-      return strictCheck();
+    gridsNeeded(_src: string, _dst: string, x: number) {
+      return (wants(x) ?? []).map((name) => ({
+        shortName: name, fullName: name, packageName: '', url: '',
+        available: visible.has(name) ? 1 : 0,
+      }));
     },
-    transform(src: string, dst: string, x: number, y: number, z: number) {
-      log.push(`transform:${src}|${dst}`);
-      return { x: x + 1, y: y + 2, z: z + 3 };
+    missingGrids(_src: string, _dst: string, xyz: Float64Array) {
+      for (let i = 0; i < xyz.length; i += 3) {
+        const refusal = refusalAt(xyz[i], xyz[i + 1]);
+        if (refusal) return refusal.reason === 'missing_grid' ? refusal : null;
+      }
+      return null;
+    },
+    transform(_src: string, _dst: string, x: number, y: number, _z: number, allowBallpark: boolean) {
+      return { x, y, z: run(x, y, allowBallpark) };
+    },
+    transformMany(_src: string, _dst: string, xyz: Float64Array, allowBallpark: boolean) {
+      const out = xyz.slice();
+      for (let i = 0; i < xyz.length; i += 3) out[i + 2] = run(xyz[i], xyz[i + 1], allowBallpark);
+      xyz.set(out);
+      return xyz;
     },
     refreshAfterGridWrite() {
-      log.push('refresh');
+      refreshes += 1;
+      visible = new Set(mounted);
     },
   };
 
   const gridProvider = {
     isMounted: (name: string) => mounted.has(name),
-    async ensureGrid(name: string, options: { signal?: AbortSignal } = {}) {
-      log.push(`ensure:${name}`);
-      ensureSignals.push(options.signal);
+    async ensureGrid(name: string, opts: { signal?: AbortSignal } = {}) {
+      signals.push(opts.signal);
       if (failingGrids.includes(name)) {
         throw new MissingGridError(`grid fetch failed: ${name}`, {
           reason: 'fetch_failed',
           missingGrids: [{ shortName: name, fullName: name, url: '' }],
         });
       }
+      fetched.push(name);
       mounted.add(name);
     },
   };
 
   const manifest = {
     version: 'v1',
+    projDb: { size: 0, sha256: '' },
     grids: Object.fromEntries(manifestGrids.map((name) => [name, { size: 1, sha256: 'x' }])),
   };
 
   return {
-    log,
-    mounted,
-    ensureSignals,
-    flow: createTransformFlow({ projModule, gridProvider, manifest }),
+    fetched,
+    signals,
+    refreshes: () => refreshes,
+    flow: createTransformFlow({ projModule, gridProvider, manifest } as never),
   };
 }
 
-const point = { src: 'EPSG:4326', dst: 'EPSG:6677', x: 139.7, y: 35.6, z: 0 };
+const pair = { src: 'EPSG:4326', dst: 'EPSG:6677' };
+const point = { ...pair, x: 139.7, y: 35.6, z: 0 };
+/** West of 0 wants west.tif, east of it east.tif. */
+const byRegion = (x: number) => [x < 0 ? 'west.tif' : 'east.tif'];
+
+const refusal = async (promise: Promise<unknown>): Promise<MissingGridError> => {
+  const error = await promise.then(() => null, (e: unknown) => e);
+  expect(error).toBeInstanceOf(MissingGridError);
+  return error as MissingGridError;
+};
+
+describe.each([{ allowBallpark: false }, { allowBallpark: true }])(
+  'createTransformFlow — grids it can fetch (allowBallpark: $allowBallpark)',
+  ({ allowBallpark }) => {
+    it('fetches what the operation needs and answers accurately', async () => {
+      const { flow, fetched, refreshes } = harness({
+        wants: () => ['a.tif', 'b.tif'], manifestGrids: ['a.tif', 'b.tif'],
+      });
+
+      const result = await flow.transform({ ...point, allowBallpark });
+
+      expect(result.z).toBe(ACCURATE);
+      expect(fetched).toEqual(['a.tif', 'b.tif']);
+      expect(refreshes()).toBe(1);
+    });
+
+    it('fetches a grid once however many calls need it', async () => {
+      const { flow, fetched, refreshes } = harness({
+        wants: () => ['a.tif'], manifestGrids: ['a.tif'],
+      });
+
+      await flow.transform({ ...point, allowBallpark });
+      await flow.transform({ ...point, allowBallpark });
+
+      expect(fetched).toEqual(['a.tif']);
+      expect(refreshes()).toBe(1);
+    });
+
+    it('fetches the grids of every region a batch crosses', async () => {
+      const { flow, fetched } = harness({
+        wants: byRegion, manifestGrids: ['west.tif', 'east.tif'],
+      });
+
+      const xyz = Float64Array.of(-10, 1, 0, 10, 2, 0, -20, 3, 0);
+      const result = await flow.transformMany({ ...pair, xyz, allowBallpark });
+
+      expect([...result]).toEqual([-10, 1, ACCURATE, 10, 2, ACCURATE, -20, 3, ACCURATE]);
+      expect(fetched).toEqual(['west.tif', 'east.tif']);
+    });
+
+    it('fetches for a nearby point that needs another grid than the last one', async () => {
+      const { flow } = harness({ wants: byRegion, manifestGrids: ['west.tif', 'east.tif'] });
+
+      await flow.transform({ ...point, x: 0.1, allowBallpark });
+      const result = await flow.transform({ ...point, x: -0.1, allowBallpark });
+
+      expect(result.z).toBe(ACCURATE);
+    });
+
+    it('hands the caller AbortSignal to the grid fetch', async () => {
+      const { flow, signals } = harness({ wants: () => ['a.tif'], manifestGrids: ['a.tif'] });
+      const controller = new AbortController();
+
+      await flow.transform({ ...point, allowBallpark, signal: controller.signal });
+
+      expect(signals).toEqual([controller.signal]);
+    });
+  },
+);
 
 describe('createTransformFlow — allowBallpark', () => {
-  it('fetches the grids the operation needs, refreshes once, then transforms', async () => {
-    const { log, flow } = harness({
-      enumerate: () => [unavailableGrid('a.tif'), unavailableGrid('b.tif')],
-      manifestGrids: ['a.tif', 'b.tif'],
-    });
+  it.each([
+    { label: 'the fetch fails', options: { wants: () => ['a.tif'], manifestGrids: ['a.tif'], failingGrids: ['a.tif'] } },
+    { label: 'the Data Origin lacks the grid', options: { wants: () => ['a.tif'] } },
+    { label: 'no accurate operation exists', options: { wants: () => null } },
+  ])('approximates when $label', async ({ options }) => {
+    const { flow, refreshes } = harness(options);
 
-    const result = await flow.transform({ ...point, allowBallpark: true });
-
-    expect(log).toEqual([
-      'gridsNeeded:0:EPSG:4326|EPSG:6677|139.7|35.6',
-      'ensure:a.tif',
-      'ensure:b.tif',
-      'refresh',
-      'transform:EPSG:4326|EPSG:6677',
-    ]);
-    expect(result).toEqual({ x: 140.7, y: 37.6, z: 3 });
-  });
-
-  it('asks again with discardMissing when the ideal grid set is not shippable', async () => {
-    const { log, flow } = harness({
-      enumerate: (discardMissing) => (discardMissing
-        ? [unavailableGrid('shipped.tif')]
-        : [unavailableGrid('unshipped.tif')]),
-      manifestGrids: ['shipped.tif'],
-    });
-
-    await flow.transform({ ...point, allowBallpark: true });
-
-    expect(log).toEqual([
-      'gridsNeeded:0:EPSG:4326|EPSG:6677|139.7|35.6',
-      'gridsNeeded:1:EPSG:4326|EPSG:6677|139.7|35.6',
-      'ensure:shipped.tif',
-      'refresh',
-      'transform:EPSG:4326|EPSG:6677',
-    ]);
-  });
-
-  it('still transforms when a grid cannot be fetched, and does not refresh', async () => {
-    const { log, flow } = harness({
-      enumerate: () => [unavailableGrid('a.tif')],
-      manifestGrids: ['a.tif'],
-      failingGrids: ['a.tif'],
-    });
-
-    await flow.transform({ ...point, allowBallpark: true });
-
-    expect(log).toEqual([
-      'gridsNeeded:0:EPSG:4326|EPSG:6677|139.7|35.6',
-      'ensure:a.tif',
-      'transform:EPSG:4326|EPSG:6677',
-    ]);
-  });
-
-  it('does not fetch a grid that is already mounted', async () => {
-    const { log, flow } = harness({
-      enumerate: () => [rawGrid('a.tif')],
-      manifestGrids: ['a.tif'],
-      mountedGrids: ['a.tif'],
-    });
-
-    await flow.transform({ ...point, allowBallpark: true });
-
-    expect(log.filter((entry) => entry.startsWith('ensure:'))).toEqual([]);
-    expect(log).not.toContain('refresh');
-  });
-
-  it('hands the caller AbortSignal to the grid fetch', async () => {
-    const { flow, ensureSignals } = harness({
-      enumerate: () => [unavailableGrid('a.tif')],
-      manifestGrids: ['a.tif'],
-    });
-    const controller = new AbortController();
-
-    await flow.transform({ ...point, signal: controller.signal });
-
-    expect(ensureSignals).toEqual([controller.signal]);
-  });
-
-  it('treats a ballpark-only enumeration as no grids and transforms anyway', async () => {
-    const { log, flow } = harness({
-      enumerate: () => {
-        throw new MissingGridError('no non-ballpark operation available', { reason: 'ballpark_only' });
-      },
-    });
-
-    await flow.transform({ ...point, allowBallpark: true });
-
-    expect(log).toEqual([
-      'gridsNeeded:0:EPSG:4326|EPSG:6677|139.7|35.6',
-      'transform:EPSG:4326|EPSG:6677',
-    ]);
+    expect((await flow.transform({ ...point, allowBallpark: true })).z).toBe(APPROXIMATE);
+    expect(refreshes()).toBe(0);
   });
 });
 
 describe('createTransformFlow — strict mode', () => {
-  it('refuses a grid the Data Origin does not ship, without a second enumeration', async () => {
-    const { log, flow } = harness({
-      enumerate: () => [unavailableGrid('unshipped.tif')],
-      manifestGrids: [],
-    });
+  it('refuses a grid the Data Origin does not ship and says so', async () => {
+    const { flow } = harness({ wants: () => ['unshipped.tif'] });
 
-    const error = await flow.transform({ ...point }).catch((e: unknown) => e);
+    const error = await refusal(flow.transform({ ...point }));
 
-    expect(error).toBeInstanceOf(MissingGridError);
-    expect((error as MissingGridError).reason).toBe('missing_grid');
-    expect((error as MissingGridError).missingGrids?.map((g) => g.fullName)).toEqual(['unshipped.tif']);
-    expect(log).toEqual(['gridsNeeded:0:EPSG:4326|EPSG:6677|139.7|35.6']);
+    expect(error.reason).toBe('missing_grid');
+    expect(error.missingGrids).toMatchObject([{ fullName: 'unshipped.tif', obtainable: false }]);
+    expect(error.point).toEqual({ x: point.x, y: point.y });
   });
 
   it('propagates a fetch failure instead of falling back', async () => {
-    const { log, flow } = harness({
-      enumerate: () => [unavailableGrid('a.tif')],
-      manifestGrids: ['a.tif'],
-      failingGrids: ['a.tif'],
-    });
-
-    const error = await flow.transform({ ...point }).catch((e: unknown) => e);
-
-    expect(error).toBeInstanceOf(MissingGridError);
-    expect((error as MissingGridError).reason).toBe('fetch_failed');
-    expect(log).not.toContain('transform:EPSG:4326|EPSG:6677');
-  });
-
-  it('lists the grids PROJ names when the strict check fails', async () => {
     const { flow } = harness({
-      enumerate: () => [rawGrid('a.tif', { available: 0 })],
-      manifestGrids: ['a.tif'],
-      mountedGrids: ['a.tif'],
-      strictCheck: () => 0,
+      wants: () => ['a.tif'], manifestGrids: ['a.tif'], failingGrids: ['a.tif'],
     });
 
-    const error = await flow.transform({ ...point }).catch((e: unknown) => e);
-
-    expect(error).toBeInstanceOf(MissingGridError);
-    expect((error as MissingGridError).reason).toBe('missing_grid');
-    expect((error as MissingGridError).missingGrids?.map((g) => g.fullName))
-      .toEqual(['/proj-data/a.tif']);
+    expect((await refusal(flow.transform({ ...point }))).reason).toBe('fetch_failed');
   });
 
-  it('reports ballpark_only when the strict check fails and PROJ names no grid', async () => {
-    // PROJ leaves fullName empty unless it opened the file
-    // (DatabaseContext::lookForGridInfo), so this is the usual shape of a
-    // strict-check failure.
-    const { flow } = harness({
-      enumerate: () => [unavailableGrid('a.tif')],
-      manifestGrids: ['a.tif'],
-      mountedGrids: ['a.tif'],
-      strictCheck: () => 0,
-    });
+  it('reports ballpark_only when no accurate operation exists', async () => {
+    const { flow } = harness({ wants: () => null });
 
-    const error = await flow.transform({ ...point }).catch((e: unknown) => e);
+    const error = await refusal(flow.transform({ ...point }));
 
-    expect(error).toBeInstanceOf(MissingGridError);
-    expect((error as MissingGridError).reason).toBe('ballpark_only');
-    expect((error as MissingGridError).missingGrids).toEqual([]);
+    expect(error.reason).toBe('ballpark_only');
+    expect(error.missingGrids).toEqual([]);
   });
 
-  it('checks a CRS pair once, and again after new grids are mounted', async () => {
-    const grids = [unavailableGrid('a.tif')];
-    const { log, flow } = harness({
-      enumerate: () => grids,
-      manifestGrids: ['a.tif', 'b.tif'],
-    });
+  it('leaves the input alone when a batch is refused partway', async () => {
+    const { flow } = harness({ wants: byRegion, manifestGrids: ['west.tif'] });
+    const xyz = Float64Array.of(-10, 1, 0, 10, 2, 0);
 
-    await flow.transform({ ...point });
-    await flow.transform({ ...point });
+    await refusal(flow.transformMany({ ...pair, xyz }));
 
-    expect(log.filter((entry) => entry.startsWith('strictCheck:'))).toHaveLength(1);
-
-    grids.push(unavailableGrid('b.tif'));
-    // A different 1 degree cell re-enumerates, finds b.tif and refreshes.
-    await flow.transform({ ...point, x: 141.2, strict: true });
-
-    expect(log.filter((entry) => entry.startsWith('strictCheck:'))).toHaveLength(2);
-  });
-});
-
-describe('createTransformFlow — prepare cache', () => {
-  it('re-uses the enumeration inside one 1 degree cell and redoes it outside', async () => {
-    const { log, flow } = harness({ enumerate: () => [], manifestGrids: [] });
-
-    await flow.transform({ ...point });
-    await flow.transform({ ...point, x: point.x + 0.1 });
-
-    expect(log.filter((entry) => entry.startsWith('gridsNeeded:'))).toHaveLength(1);
-
-    await flow.transform({ ...point, x: point.x + 1 });
-
-    expect(log.filter((entry) => entry.startsWith('gridsNeeded:'))).toHaveLength(2);
-  });
-
-  it('enumerates again after the prepare cache is cleared', async () => {
-    const { log, flow } = harness({ enumerate: () => [], manifestGrids: [] });
-
-    await flow.transform({ ...point });
-    flow.clearPrepareCache();
-    await flow.transform({ ...point });
-
-    expect(log.filter((entry) => entry.startsWith('gridsNeeded:'))).toHaveLength(2);
+    expect([...xyz]).toEqual([-10, 1, 0, 10, 2, 0]);
   });
 });
 
 describe('createTransformFlow — preloadGrids', () => {
   it('fetches every Manifest grid and reports progress', async () => {
     const names = ['a.tif', 'b.tif', 'c.tif', 'd.tif', 'e.tif', 'f.tif', 'g.tif'];
-    const { log, flow } = harness({ manifestGrids: names });
+    const { fetched, refreshes, flow } = harness({ manifestGrids: names });
     const events: Array<{ done: number; total: number }> = [];
 
     const result = await flow.preloadGrids('all', { onProgress: (event) => events.push(event) });
 
     expect(result).toEqual({ fetched: 7 });
-    expect(log.filter((entry) => entry.startsWith('ensure:'))).toEqual(names.map((n) => `ensure:${n}`));
+    expect(fetched).toEqual(names);
     expect(events).toEqual([{ done: 6, total: 7 }, { done: 7, total: 7 }]);
-    expect(log.filter((entry) => entry === 'refresh')).toHaveLength(1);
+    expect(refreshes()).toBe(1);
   });
 
-  it('takes only the unavailable grids of the given CRS pairs', async () => {
-    const { log, flow } = harness({
-      enumerate: () => [rawGrid('mounted.tif'), unavailableGrid('needed.tif')],
-      manifestGrids: ['mounted.tif', 'needed.tif'],
+  it('does not fetch again what the given CRS pairs already have', async () => {
+    const { fetched, flow } = harness({
+      wants: () => ['a.tif', 'b.tif'],
+      manifestGrids: ['a.tif', 'b.tif', 'other.tif'],
     });
+    await flow.preloadGrids([{ src: 'EPSG:4326', dst: 'EPSG:6677', x: 1, y: 2 }]);
+    expect(fetched).toEqual(['a.tif', 'b.tif']);
+    fetched.length = 0;
 
     const result = await flow.preloadGrids([{ src: 'EPSG:4326', dst: 'EPSG:6677', x: 1, y: 2 }]);
 
-    expect(result).toEqual({ fetched: 1 });
-    expect(log.filter((entry) => entry.startsWith('ensure:'))).toEqual(['ensure:needed.tif']);
+    expect(result).toEqual({ fetched: 0 });
+    expect(fetched).toEqual([]);
   });
 
   it('hands the caller AbortSignal to each grid fetch', async () => {
-    const { flow, ensureSignals } = harness({ manifestGrids: ['a.tif', 'b.tif'] });
+    const { flow, signals } = harness({ manifestGrids: ['a.tif', 'b.tif'] });
     const controller = new AbortController();
 
     await flow.preloadGrids('all', { signal: controller.signal });
 
-    expect(ensureSignals).toEqual([controller.signal, controller.signal]);
+    expect(signals).toEqual([controller.signal, controller.signal]);
   });
 
   it('reports an empty run without refreshing', async () => {
-    const { log, flow } = harness({ manifestGrids: [] });
+    const { refreshes, flow } = harness({ manifestGrids: [] });
     const events: Array<{ done: number; total: number }> = [];
 
     const result = await flow.preloadGrids('all', { onProgress: (event) => events.push(event) });
 
     expect(result).toEqual({ fetched: 0 });
     expect(events).toEqual([{ done: 0, total: 0 }]);
-    expect(log).toEqual([]);
+    expect(refreshes()).toBe(0);
   });
 
   it('rejects a spec that is neither "all" nor a list of CRS pairs', async () => {

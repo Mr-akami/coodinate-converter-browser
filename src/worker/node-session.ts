@@ -8,7 +8,7 @@
  */
 
 import { createHash } from 'node:crypto';
-import { readFile } from 'node:fs/promises';
+import { readFile, realpath } from 'node:fs/promises';
 import { join } from 'node:path';
 
 import { createProjModule } from './proj-module.js';
@@ -56,7 +56,8 @@ export function createNodeSession() {
       // start. The module sits next to its own loader, so say so.
       wasmUrl: message.wasmUrl,
       memfsPath,
-      nodeDataDir: dataDir,
+      // NODEFS cannot mount a symlink, a common way to name the current release.
+      nodeDataDir: await realpath(dataDir),
     });
 
     flow = createTransformFlow({

@@ -10,8 +10,8 @@ application serves `proj.db` and the grids as static files; there is no server
 component in production.
 
 Read `docs/refactor-plan.md` for the design and the reasoning behind it,
-`CONTEXT.md` for the vocabulary, and `docs/adr/` for the three decisions that
-are hard to reverse.
+`CONTEXT.md` for the vocabulary, and `docs/adr/` for the decisions that are
+hard to reverse.
 
 ## Development
 
@@ -36,12 +36,18 @@ machine under load. Run it in the background and poll rather than blocking.
 npm run test:native    # C++ wrapper, AddressSanitizer and UndefinedBehaviorSanitizer
 npm run test:unit      # vitest, including the Node runtime
 npm run test:browser    # end-to-end against tests/reference.csv
+npm run test:parity    # wrapper and wasm against real cs2cs, random CRS pairs
 npm run typecheck
 ```
 
 The native tests link the PROJ submodule directly and run in seconds, so they
 are the right place to pin wrapper behaviour. The browser suite is slow and
 needs a built wasm module and a built Data Origin.
+
+Run `test:parity` after any change to CRS handling; add `-- --lazy` for strict
+mode with grids arriving on demand. The fixed reference rows passed 335/335
+while one random point in four disagreed with cs2cs. `BROWSER_PATH` points the
+browser suite at an installed Chrome.
 
 ## Architecture
 
@@ -88,4 +94,6 @@ directory keeps its CMake cache and the new flags never reach PROJ.
 - `scripts/build-proj-native.sh` — host build for the native tests
 - `scripts/build-data-dist.mjs` — generates a Data Origin
 - `docs/refactor-plan.md` — design and rationale
-- `docs/adr/` — static hosting, WORKERFS, refusing rather than approximating
+- `scripts/parity.sh`, `tests/parity/` — comparison with cs2cs
+- `docs/adr/` — static hosting, WORKERFS, refusing rather than approximating,
+  following cs2cs without compiling it in

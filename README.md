@@ -63,6 +63,13 @@ directions, whatever axis order the EPSG registry declares for the CRS.
 
 `opts` is `{ allowBallpark?: boolean, signal?: AbortSignal }`.
 
+A CRS is given in any form `cs2cs` accepts: an authority code (`EPSG:6677`,
+`EPSG:6677+6695`), a name, WKT, PROJJSON or a PROJ string. Results agree with
+`cs2cs` except that coordinates are always lon,lat or easting,northing, and in
+the unit of the CRS (`cs2cs` prints degrees even for a CRS in grads). When the
+target is a vertical CRS alone and the source is projected, x and y come back as
+lon,lat, which is what PROJ answers.
+
 The package is TypeScript, built with Vite and published with declarations.
 
 ### Synchronous use inside your own worker
@@ -120,6 +127,8 @@ try {
   }
 }
 ```
+
+A batch that crosses regions fetches the grids of every region it touches.
 
 Passing `allowBallpark: true` gives you what `cs2cs` does instead: PROJ falls
 back to a datum-shift-free approximation. That is a reasonable choice when you
