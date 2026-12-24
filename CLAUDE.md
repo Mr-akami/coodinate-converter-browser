@@ -50,9 +50,9 @@ mode with grids arriving on demand. The fixed reference rows passed 335/335
 while one random point in four disagreed with cs2cs. `BROWSER_PATH` points the
 browser suite at an installed Chrome.
 
-CI (`.github/workflows/ci.yml`) runs all but the browser suite, on public data
-from `scripts/fetch-test-data.sh`. Our customised `proj.db` is not public, so
-native tests marked `needs_custom_db` are skipped there; run them locally.
+`scripts/fetch-test-data.sh <dir>` makes a small public data set for machines
+without the full one; point `PROJ_TEST_DATA_DIR` at it. Native tests marked
+`needs_custom_db` are skipped there.
 
 ## Architecture
 

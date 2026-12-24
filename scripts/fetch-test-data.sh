@@ -3,7 +3,7 @@ set -euo pipefail
 
 # Makes a small proj-data directory from public sources: proj.db as the PROJ
 # submodule builds it, and the grids the native, unit and smoke tests use. For
-# machines without the full set, such as CI. Run build-proj-native.sh first.
+# machines without the full set. Run build-proj-native.sh first.
 #
 # Usage: scripts/fetch-test-data.sh <out>
 
