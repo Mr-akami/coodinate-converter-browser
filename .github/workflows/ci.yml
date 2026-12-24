@@ -18,7 +18,8 @@ env:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    # Playwright 1.59 has no browsers for the 26.04 behind ubuntu-latest.
+    runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
@@ -36,9 +37,10 @@ jobs:
         run: echo "commit=$(git rev-parse HEAD:third_party/proj)" >> "$GITHUB_OUTPUT"
       # A checkout stamps the sources as new, which would rebuild all of a cached PROJ.
       - run: find third_party/proj -exec touch -h -d 2020-01-01 {} +
-      - uses: actions/cache@v4
+      - uses: actions/cache/restore@v4
+        id: cache
         with:
-          path: |
+          path: &built |
             build/proj-native
             build/proj-wasm
             build/wasm-deps
@@ -54,6 +56,12 @@ jobs:
       - run: npm run test:native
       - name: Build the wasm module
         run: nix develop --command ./scripts/build-proj-wasm.sh
+      # Saved here, not at the end, so a failing test does not cost the build.
+      - uses: actions/cache/save@v4
+        if: steps.cache.outputs.cache-hit != 'true'
+        with:
+          path: *built
+          key: ${{ steps.cache.outputs.cache-primary-key }}
       - run: npm run typecheck
       - run: npm run build:lib
       - run: npm run test:unit
