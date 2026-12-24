@@ -131,7 +131,7 @@ if [[ "${WITH_ZLIB}" == "1" ]]; then
       -DCMAKE_INSTALL_PREFIX="${DEPS_INSTALL_DIR}" \
       -DBUILD_SHARED_LIBS=OFF \
       -DZLIB_BUILD_EXAMPLES=OFF
-    cmake --build build_wasm -j
+    cmake --build build_wasm -j "${CMAKE_BUILD_PARALLEL_LEVEL:-$(nproc)}"
     cmake --install build_wasm
 
     if [[ -f "${DEPS_INSTALL_DIR}/lib/libzlibstatic.a" ]]; then
@@ -186,7 +186,7 @@ if [[ "${WITH_TIFF}" == "1" ]]; then
       -DCMAKE_PREFIX_PATH="${DEPS_INSTALL_DIR}" \
       -DZLIB_INCLUDE_DIR="${DEPS_INSTALL_DIR}/include" \
       -DZLIB_LIBRARY="${ZLIB_LIB}"
-    cmake --build build_wasm -j
+    cmake --build build_wasm -j "${CMAKE_BUILD_PARALLEL_LEVEL:-$(nproc)}"
     cmake --install build_wasm
     popd >/dev/null
   fi
@@ -218,7 +218,7 @@ fi
 
 emcmake cmake -S "${PROJ_DIR}" -B "${BUILD_DIR}" "${PROJ_CMAKE_ARGS[@]}"
 
-cmake --build "${BUILD_DIR}" -j
+cmake --build "${BUILD_DIR}" -j "${CMAKE_BUILD_PARALLEL_LEVEL:-$(nproc)}"
 
 if [[ ! -f "${WRAPPER_SRC}" ]]; then
   echo "Wrapper not found at ${WRAPPER_SRC}."
