@@ -93,7 +93,7 @@ if [[ ! -f "${BUILD_DIR}/lib/libproj.a" ]]; then
     -DTIFF_LIBRARY_RELEASE="${TIFF_LIBDIR}/libtiff.so" \
     -DZLIB_INCLUDE_DIR="${ZLIB_INC}" \
     -DZLIB_LIBRARY="${ZLIB_LIBDIR}/libz.so"
-  cmake --build "${BUILD_DIR}" -j
+  cmake --build "${BUILD_DIR}" -j "${CMAKE_BUILD_PARALLEL_LEVEL:-$(nproc)}"
 fi
 
 if [[ ! -f "${WRAPPER_SRC}" ]]; then
