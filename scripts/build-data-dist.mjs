@@ -9,9 +9,9 @@
  *   data-dist/v/<version>/proj.db
  *   data-dist/v/<version>/grids/<name>
  *
- * The version is the first 16 hex characters of sha256(proj.db), so the same
- * input always produces the same paths and a changed database always produces
- * new ones. Everything under v/<version>/ can therefore be served immutable
+ * The version is the first 16 hex characters of a SHA-256 over the hashes of
+ * proj.db and every grid, so the same input always produces the same paths and
+ * a changed database or grid always produces new ones. Everything under v/<version>/ can therefore be served immutable
  * and cached forever; only the top-level manifest.json needs no-cache.
  *
  * Which grids are included: the names proj.db itself references, intersected
@@ -113,11 +113,6 @@ const onDisk = new Set(
 );
 
 const projDbHash = sha256File(DB_PATH);
-const version = projDbHash.slice(0, 16);
-const versionDir = join(OUT_DIR, 'v', version);
-const gridsDir = join(versionDir, 'grids');
-mkdirSync(gridsDir, { recursive: true });
-
 const grids = {};
 let totalGridBytes = 0;
 let missing = 0;
@@ -132,8 +127,14 @@ for (const name of referenced) {
   const size = statSync(source).size;
   grids[name] = { size, sha256: sha256File(source) };
   totalGridBytes += size;
-  place(source, join(gridsDir, name));
 }
+
+const contents = [['proj.db', projDbHash], ...Object.entries(grids).map(([name, g]) => [name, g.sha256])];
+const version = createHash('sha256').update(JSON.stringify(contents)).digest('hex').slice(0, 16);
+const versionDir = join(OUT_DIR, 'v', version);
+const gridsDir = join(versionDir, 'grids');
+mkdirSync(gridsDir, { recursive: true });
+for (const name of Object.keys(grids)) place(join(DATA_DIR, name), join(gridsDir, name));
 
 place(DB_PATH, join(versionDir, 'proj.db'));
 

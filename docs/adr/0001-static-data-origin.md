@@ -44,3 +44,13 @@ seeing a 410.
 
 The host application takes on deciding which grids to ship and under what
 licence terms, which was always theirs to decide and is now explicit.
+
+## Amendment, 2026-12-24
+
+The Data Version is now a hash over the hashes of proj.db and every grid.
+Hashing proj.db alone let a grid be replaced under an unchanged version, and
+clients kept the old bytes: HTTP caches because the path is immutable, OPFS
+because the grid was already stored. The price is that replacing one grid makes
+every client download proj.db and its grids again.
+
+On Node, a plain proj-data directory still reports the hash of proj.db.

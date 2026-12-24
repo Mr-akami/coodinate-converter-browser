@@ -30,9 +30,9 @@ data-dist/v/<version>/proj.db
 data-dist/v/<version>/grids/<name>
 ```
 
-The version is derived from the hash of `proj.db`, so a given version's files
-can never change. Serve everything under `v/<version>/` immutable and
-long-lived, and the top-level `manifest.json` with `no-cache`.
+The version is derived from the hashes of `proj.db` and the grids, so a given
+version's files can never change. Serve everything under `v/<version>/`
+immutable and long-lived, and the top-level `manifest.json` with `no-cache`.
 
 Serve `proj.db` compressed: gzip takes it from 9.8 MB to 1.9 MB, and it is the
 largest thing a first visit downloads. The wasm module goes from 4.1 MB to

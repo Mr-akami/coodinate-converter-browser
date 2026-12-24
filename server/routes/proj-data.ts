@@ -91,7 +91,7 @@ export function registerProjDataRoutes(
   });
 
   /* Everything addressed by version is immutable: the version is derived from
-     the hash of proj.db, so these bytes can never change under this path. */
+     the hashes of proj.db and the grids, so these bytes can never change under this path. */
   app.get('/api/proj-data/v/:version/proj.db', async (c) => {
     const path = safeJoin(root, 'v', c.req.param('version'), 'proj.db');
     if (!path) return c.text('bad version', 400);

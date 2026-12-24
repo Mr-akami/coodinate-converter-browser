@@ -27,12 +27,14 @@ const everythingPresent: GridProvider = {
 };
 
 /*
- * The browser's Data Version is the hash of proj.db, and using the same rule
- * here means a server and a browser reporting the same version really are
- * reading the same database.
+ * A Data Origin says which Data Version it is, the one a browser reports for
+ * the same files. A plain proj-data directory has none, and hashing close to a
+ * gigabyte of grids at startup is too slow, so proj.db alone names it.
  */
-async function dataVersionOf(dbPath: string): Promise<string> {
-  const bytes = await readFile(dbPath);
+async function dataVersionOf(dataDir: string): Promise<string> {
+  const manifest = await readFile(join(dataDir, 'manifest.json'), 'utf8').catch(() => null);
+  if (manifest) return JSON.parse(manifest).version;
+  const bytes = await readFile(join(dataDir, 'proj.db'));
   return createHash('sha256').update(bytes).digest('hex').slice(0, 16);
 }
 
@@ -47,7 +49,7 @@ export function createNodeSession() {
 
   async function init(message: any) {
     const { dataDir, memfsPath } = message.node;
-    dataVersion = await dataVersionOf(join(dataDir, 'proj.db'));
+    dataVersion = await dataVersionOf(dataDir);
 
     const projModule = await createProjModule({
       moduleUrl: message.moduleUrl,
