@@ -32,4 +32,5 @@ void test_projected_to_vertical_returns_lon_lat();
 void test_crs_given_by_name_gains_its_height();
 void test_strict_refuses_height_from_2d_source();
 void test_catalog_strict_selection();
+void test_catalog_strict_wants_the_grid_proj_retries_with();
 void test_gdal_wkt1_prefix_drops_area_of_use();

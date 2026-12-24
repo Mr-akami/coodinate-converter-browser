@@ -34,6 +34,10 @@ The version is derived from the hash of `proj.db`, so a given version's files
 can never change. Serve everything under `v/<version>/` immutable and
 long-lived, and the top-level `manifest.json` with `no-cache`.
 
+Serve `proj.db` compressed: gzip takes it from 9.8 MB to 1.9 MB, and it is the
+largest thing a first visit downloads. The wasm module goes from 4.1 MB to
+1.4 MB.
+
 The PROJ community CDN at cdn.proj.org cannot stand in for this. It has no
 `proj.db`, and it replaces files in place, which pinned hashes cannot tolerate.
 
@@ -69,6 +73,25 @@ A CRS is given in any form `cs2cs` accepts: an authority code (`EPSG:6677`,
 the unit of the CRS (`cs2cs` prints degrees even for a CRS in grads). When the
 target is a vertical CRS alone and the source is projected, x and y come back as
 lon,lat, which is what PROJ answers.
+
+### With a bundler
+
+A bundler does not carry the worker and the wasm module along. Copy the
+package's `dist/` to your static files, on the same origin as the page, and say
+where the worker is:
+
+```bash
+cp -r node_modules/@mr-akami/proj-wasm-proj-data/dist public/proj
+```
+
+```js
+const proj = await createProj({
+  dataBaseUrl: '/proj-data',
+  workerUrl: '/proj/lib/proj-worker.js',
+});
+```
+
+`createEmbeddedProj` takes `moduleUrl: '/proj/proj_wasm.js'` instead.
 
 The package is TypeScript, built with Vite and published with declarations.
 
@@ -152,7 +175,8 @@ const proj = await createProjNode({ dataDir: './data-dist' }); // a Data Origin 
 The same wasm module, the same `proj.db`, the same grids, so a server and a
 browser return the same numbers. Nothing is downloaded: the directory is
 mounted and PROJ reads it in place. It runs in a worker thread so a server's
-event loop is not blocked; pass `inProcess: true` for scripts.
+event loop is not blocked; pass `inProcess: true` for scripts. An idle instance
+does not keep the process alive.
 
 Use `transformMany` for bulk work. Measured on 200,000 points between
 EPSG:4326 and EPSG:6677 on one machine:
@@ -168,9 +192,10 @@ caller pays for is the message round trip, so make few of them.
 
 ## Browser support
 
-Chrome, Firefox and Safari. The library needs the Origin Private File System
-with synchronous access handles, WebAssembly exception handling, and Web Locks,
-all of which those three have had for some years.
+Chrome, Firefox and Safari, on HTTPS or localhost. The library needs the Origin
+Private File System, WebAssembly exception handling and Web Locks. It writes
+with `createWritable` where that exists and with synchronous access handles
+otherwise, which is the case in Safari before 26.
 
 The end-to-end suite runs on Chromium and Firefox here and passes identically
 on both. WebKit is not exercised in this repository's environment, which lacks

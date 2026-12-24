@@ -21,6 +21,33 @@ function isMissingEntry(err: unknown): boolean {
   return !!err && MISSING_ENTRY_ERRORS.includes((err as Error).name);
 }
 
+/*
+ * Safari has createWritable only from version 26, and synchronous access
+ * handles, which exist in workers alone, since 15.2. createWritable comes first
+ * because it takes no exclusive lock, so two tabs may store the same grid.
+ */
+async function openForWriting(handle: FileSystemFileHandle) {
+  if (typeof handle.createWritable === 'function') {
+    const writable = await handle.createWritable();
+    return {
+      write: (chunk: Uint8Array) => writable.write(chunk as unknown as BufferSource),
+      close: () => writable.close(),
+    };
+  }
+  const access = await (handle as any).createSyncAccessHandle();
+  access.truncate(0);
+  let at = 0;
+  return {
+    async write(chunk: Uint8Array) {
+      at += access.write(chunk, { at });
+    },
+    async close() {
+      access.flush();
+      access.close();
+    },
+  };
+}
+
 /** @param dirName directory under the origin private file system */
 export async function createOpfsStore(dirName: string): Promise<DataStore> {
   const root = await navigator.storage.getDirectory();
@@ -56,18 +83,11 @@ export async function createOpfsStore(dirName: string): Promise<DataStore> {
     },
 
     async writeStream(path: string) {
-      const handle = await resolveFile(path, true);
-      const writable = await handle.createWritable();
-      return {
-        write: (chunk: Uint8Array) => writable.write(chunk as unknown as BufferSource),
-        close: () => writable.close(),
-      };
+      return openForWriting(await resolveFile(path, true));
     },
 
     async publish(path: string) {
-      const handle = await resolveFile(`${path}.ok`, true);
-      const writable = await handle.createWritable();
-      await writable.close();
+      await resolveFile(`${path}.ok`, true);
     },
 
     async isPublished(path: string) {

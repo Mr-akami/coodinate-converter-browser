@@ -132,6 +132,15 @@ export async function createProjNode({
 function createWorkerThreadTransport(): RpcPort {
   const workerPath = fileURLToPath(new URL(NODE_WORKER_PATH, import.meta.url));
   const worker = new Worker(workerPath);
+
+  // Keeps the process alive only while an answer is due, so a script neither
+  // hangs for want of dispose() nor exits in the middle of an await. The worker
+  // answers every message once. unref() comes after on(), which refs again.
+  let due = 0;
+  worker.on('message', () => {
+    due -= 1;
+    if (due === 0) worker.unref();
+  });
   worker.unref();
 
   return {
@@ -140,6 +149,8 @@ function createWorkerThreadTransport(): RpcPort {
       else if (type === 'error') worker.on('error', (error) => handler(error));
     },
     postMessage(message: unknown, transfer?: Transferable[]) {
+      due += 1;
+      worker.ref();
       worker.postMessage(message, transfer as never);
     },
     terminate() {

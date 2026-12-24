@@ -140,6 +140,7 @@ export function createNodeSession() {
           error: err instanceof Error ? err.message : String(err),
           errorKind: (err as any)?.reason,
           missingGrids: (err as any)?.missingGrids,
+          point: (err as any)?.point,
         };
       }
     },

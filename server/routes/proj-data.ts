@@ -74,7 +74,7 @@ export function registerProjDataRoutes(
 
   /* The pointer to the current Data Version must never be cached, or a client
      keeps asking for a version that has been retired. */
-  app.get('/api/proj-data/manifest', async (c) => {
+  app.get('/api/proj-data/manifest.json', async (c) => {
     const body = await sendFile(
       join(root, 'manifest.json'),
       'application/json; charset=utf-8',
@@ -83,7 +83,7 @@ export function registerProjDataRoutes(
     return body ?? c.text('manifest not built', 404);
   });
 
-  app.get('/api/proj-data/v/:version/manifest', async (c) => {
+  app.get('/api/proj-data/v/:version/manifest.json', async (c) => {
     const path = safeJoin(root, 'v', c.req.param('version'), 'manifest.json');
     if (!path) return c.text('bad version', 400);
     const body = await sendFile(path, 'application/json; charset=utf-8', 'no-cache');

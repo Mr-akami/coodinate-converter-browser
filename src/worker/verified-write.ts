@@ -30,14 +30,18 @@ export async function writeVerifiedFile({ store, path, source, expected, onBytes
   const hash = createSha256();
   let received = 0;
 
-  for await (const chunk of source) {
-    if (chunk.length === 0) continue;
-    hash.update(chunk);
-    received += chunk.length;
-    await writable.write(chunk);
-    if (onBytes) onBytes(received);
+  // Closed on failure too: a handle left open can lock the file against a retry.
+  try {
+    for await (const chunk of source) {
+      if (chunk.length === 0) continue;
+      hash.update(chunk);
+      received += chunk.length;
+      await writable.write(chunk);
+      if (onBytes) onBytes(received);
+    }
+  } finally {
+    await writable.close();
   }
-  await writable.close();
 
   if (expected) {
     if (received !== expected.size) {

@@ -3,6 +3,7 @@
 #include <proj.h>
 #include <sys/stat.h>
 
+#include <algorithm>
 #include <cctype>
 #include <cmath>
 #include <cstddef>
@@ -58,13 +59,21 @@ struct Operation {
  * they were listed with. Kept alive because PROJ caches each operation's area
  * in the list, which is what makes a per-point choice cheap after the first.
  */
+struct StrictCandidate {
+  /* -1 not checked yet, 0 runnable, 1 needs an unmounted grid. */
+  signed char missing = -1;
+  /* On its own and over the mounted grids; built when first needed. */
+  PjPtr op;
+};
+
 struct StrictSelection {
   PJ_CONTEXT* ctx = nullptr;
   ObjListPtr list;
   int count = 0;
   bool swap_in = false;
-  /* Per candidate: -1 not checked yet, 0 runnable, 1 needs an unmounted grid. */
-  std::vector<signed char> missing;
+  std::vector<StrictCandidate> candidates;
+  /* Source x,y to WGS 84 lon,lat, near enough to test an area of use. */
+  PjPtr to_lon_lat;
 };
 
 /* What has been worked out for one (src, dst). Each part is filled on first use. */
@@ -468,7 +477,7 @@ int ensure_selection(PairState* pair) {
     sel.count = proj_list_get_count(list.get());
     sel.list = std::move(list);
     sel.swap_in = crs.swap_in;
-    sel.missing.assign(static_cast<std::size_t>(sel.count), -1);
+    sel.candidates.resize(static_cast<std::size_t>(sel.count));
     return true;
   };
 
@@ -519,7 +528,7 @@ void for_each_strict_grid(const StrictSelection& sel, int index, Visit visit) {
 }
 
 bool strict_candidate_missing(StrictSelection* sel, int index) {
-  signed char& known = sel->missing[static_cast<std::size_t>(index)];
+  signed char& known = sel->candidates[static_cast<std::size_t>(index)].missing;
   if (known < 0) {
     known = 0;
     for_each_strict_grid(*sel, index, [&](const char*, const char*, const char*,
@@ -529,6 +538,100 @@ bool strict_candidate_missing(StrictSelection* sel, int index) {
     });
   }
   return known == 1;
+}
+
+/* Whether candidate `index` gives a coordinate at (x, y), which it does not
+   where its grid holds no data. */
+bool strict_candidate_answers(StrictSelection* sel, int index, double x, double y) {
+  PJ_CONTEXT* const ctx = state().ctx.get();
+  PjPtr& op = sel->candidates[static_cast<std::size_t>(index)].op;
+  if (!op) {
+    const PjPtr listed(proj_list_get(sel->ctx, sel->list.get(), index));
+    const char* text = proj_as_proj_string(sel->ctx, listed.get(), PJ_PROJ_5, nullptr);
+    if (text) op.reset(proj_create(ctx, text));
+    if (!op) return true;
+  }
+  const PJ_COORD at = proj_coord(sel->swap_in ? y : x, sel->swap_in ? x : y, 0.0, HUGE_VAL);
+  return proj_trans(op.get(), PJ_FWD, at).xyz.x != HUGE_VAL;
+}
+
+/*
+ * The candidate PROJ would turn to at (x, y) once those in `tried` gave
+ * nothing, or -1. PROJ's own function cannot leave a candidate out, so this
+ * repeats its rule: best accuracy, then smallest area. It decides only which
+ * grids to ask for; proj_trans still picks the operation that runs.
+ */
+int strict_next_candidate(PairState* pair, const std::vector<int>& tried, double x, double y) {
+  PJ_CONTEXT* const ctx = state().ctx.get();
+  StrictSelection& sel = pair->selection;
+  if (!sel.to_lon_lat) {
+    CrsPair crs;
+    if (!parse_pair(ctx, pair->src.c_str(), pair->dst.c_str(), &crs)) return -1;
+    PjPtr horizontal = crs_get_horizontal_2d(ctx, crs.src.get());
+    if (!horizontal) horizontal = crs_get_horizontal_2d(ctx, crs.dst.get());
+    const PjPtr wgs84(proj_create(ctx, "OGC:CRS84"));
+    if (!horizontal || !wgs84) return -1;
+    const PjPtr raw(proj_create_crs_to_crs_from_pj(ctx, horizontal.get(), wgs84.get(),
+                                                   nullptr, nullptr));
+    if (raw) sel.to_lon_lat.reset(proj_normalize_for_visualization(ctx, raw.get()));
+    if (!sel.to_lon_lat) return -1;
+  }
+  const PJ_COORD at = proj_trans(sel.to_lon_lat.get(), PJ_FWD, proj_coord(x, y, 0.0, HUGE_VAL));
+
+  int best = -1;
+  double best_accuracy = 0.0;
+  double best_area = 0.0;
+  for (int i = 0; i < sel.count; ++i) {
+    if (std::find(tried.begin(), tried.end(), i) != tried.end()) continue;
+    const PjPtr op(proj_list_get(sel.ctx, sel.list.get(), i));
+    double west = 0.0, south = 0.0, east = 0.0, north = 0.0;
+    if (!op || !proj_get_area_of_use(sel.ctx, op.get(), &west, &south, &east, &north, nullptr)) {
+      continue;
+    }
+    const bool in_lon = west <= east ? at.xy.x >= west && at.xy.x <= east
+                                     : at.xy.x >= west || at.xy.x <= east;
+    if (!in_lon || at.xy.y < south || at.xy.y > north) continue;
+
+    const double stated = proj_coordoperation_get_accuracy(sel.ctx, op.get());
+    const double accuracy = stated < 0.0 ? HUGE_VAL : stated;
+    const double area = (east - west + (west <= east ? 0.0 : 360.0)) * (north - south);
+    if (best < 0 || accuracy < best_accuracy ||
+        (accuracy == best_accuracy && area < best_area)) {
+      best = i;
+      best_accuracy = accuracy;
+      best_area = area;
+    }
+  }
+  return best;
+}
+
+/*
+ * strict_wanted: the candidate whose grids must be mounted before PROJ runs at
+ * (x, y), or -1 when nothing it could use there is missing.
+ *
+ * Where the best candidate's grid holds no data, PROJ silently moves on to the
+ * next one, twice at most. With that one's grids not mounted it would fail, or
+ * settle for a worse one than it would with the whole catalog.
+ */
+int strict_wanted(PairState* pair, double x, double y, bool has_coord) {
+  StrictSelection& sel = pair->selection;
+  int index = strict_index(sel, x, y, has_coord);
+  if (strict_candidate_missing(&sel, index)) return index;
+  if (!has_coord) return -1;
+
+  bool complete = true;
+  for (int i = 0; i < sel.count && complete; ++i) complete = !strict_candidate_missing(&sel, i);
+  if (complete) return -1;
+
+  constexpr std::size_t kProjRetries = 2;
+  std::vector<int> tried;
+  while (!strict_candidate_answers(&sel, index, x, y) && tried.size() < kProjRetries) {
+    tried.push_back(index);
+    index = strict_next_candidate(pair, tried, x, y);
+    if (index < 0) return -1;
+    if (strict_candidate_missing(&sel, index)) return index;
+  }
+  return -1;
 }
 
 /*
@@ -541,8 +644,8 @@ int strict_check_point(PairState* pair, double x, double y, bool has_coord) {
   const int code = ensure_selection(pair);
   if (code != 0) return code;
   StrictSelection& sel = pair->selection;
-  const int index = strict_index(sel, x, y, has_coord);
-  if (!strict_candidate_missing(&sel, index)) return 0;
+  const int index = strict_wanted(pair, x, y, has_coord);
+  if (index < 0) return 0;
 
   WrapperState& s = state();
   s.last_missing = "{\"x\":";

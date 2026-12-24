@@ -104,14 +104,16 @@ export function createProjApi(rpc: Rpc, manifest: { version: string }): Proj {
       throw new RangeError('transformMany: xyz length must be a multiple of 3');
     }
     if (xyz.length === 0) return new Float64Array(0);
+    // The whole buffer travels, so a view of part of one needs its own.
+    const points = xyz.byteLength === xyz.buffer.byteLength ? xyz : xyz.slice();
 
     const result = await rpc.request(
       {
         type: 'transformMany',
         src, dst,
-        xyz: xyz.buffer,
+        xyz: points.buffer,
         allowBallpark: opts.allowBallpark === true,
-        transfer: [xyz.buffer],
+        transfer: [points.buffer],
       },
       { signal: opts.signal },
     );

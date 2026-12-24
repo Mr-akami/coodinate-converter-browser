@@ -72,7 +72,9 @@ export async function createEmbeddedProj({
 
   const projDbFile = await store.getFile(`${dataVersion}/proj.db`);
   const projModule = await createProjModule({
-    moduleUrl: moduleUrl ?? new URL(WASM_MODULE_PATH, import.meta.url).href,
+    moduleUrl: moduleUrl
+      ? new URL(moduleUrl, location.href).href
+      : new URL(WASM_MODULE_PATH, import.meta.url).href,
     wasmUrl,
     memfsPath,
     projDbBytes: new Uint8Array(await projDbFile.arrayBuffer()),
@@ -98,11 +100,7 @@ export async function createEmbeddedProj({
         await flow.preloadGrids([{ src, dst }], { signal });
         return;
       }
-      for (let i = 0; i + 2 < samples.length; i += 3) {
-        await flow.transform({
-          src, dst, x: samples[i], y: samples[i + 1], z: samples[i + 2], allowBallpark, signal,
-        });
-      }
+      await flow.transformMany({ src, dst, xyz: samples.slice(), allowBallpark, signal });
     },
     transformManySync(src, dst, xyz, allowBallpark = false) {
       if (!(xyz instanceof Float64Array) || xyz.length % 3 !== 0) {

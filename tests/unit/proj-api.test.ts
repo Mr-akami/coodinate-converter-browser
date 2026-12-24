@@ -118,6 +118,16 @@ describe('createProjApi', () => {
     expect(rpc.calls[0]!.message.transfer).toEqual([input.buffer]);
   });
 
+  it('sends only the points of a view onto a larger buffer', async () => {
+    const rpc = fakeRpc({ xyz: new Float64Array(3).buffer });
+    const api = createProjApi(rpc, manifest);
+    const all = new Float64Array([1, 2, 3, 4, 5, 6, 7, 8, 9]);
+
+    await api.transformMany('EPSG:4326', 'EPSG:6677', all.subarray(3, 6));
+
+    expect(Array.from(new Float64Array(rpc.calls[0]!.message.xyz))).toEqual([4, 5, 6]);
+  });
+
   it('rejects a batch whose length is not a whole number of points', async () => {
     const rpc = fakeRpc();
     const api = createProjApi(rpc, manifest);
