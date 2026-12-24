@@ -45,6 +45,7 @@ async function run() {
     const userDataDir = resolve(repoRoot, '.playwright');
     const context = await chromium.launchPersistentContext(userDataDir, {
       headless: true,
+      executablePath: process.env.BROWSER_PATH,
       args: ['--no-sandbox'],
     });
 

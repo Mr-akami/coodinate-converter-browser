@@ -3,11 +3,13 @@
 #include <proj.h>
 #include <sys/stat.h>
 
+#include <cctype>
 #include <cmath>
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <list>
 #include <memory>
 #include <string>
 #include <utility>
@@ -36,22 +38,19 @@ using ObjListPtr = std::unique_ptr<PJ_OBJ_LIST, ObjListDeleter>;
 using FactoryContextPtr =
     std::unique_ptr<PJ_OPERATION_FACTORY_CONTEXT, FactoryContextDeleter>;
 
-struct OperationKey {
-  std::string src;
-  std::string dst;
-  bool allow_ballpark = false;
-
-  bool operator==(const OperationKey& other) const {
-    return src == other.src && dst == other.dst &&
-           allow_ballpark == other.allow_ballpark;
-  }
+/* Two CRS in one context, with the axis swaps that turn JS order (lon,lat or
+   easting,northing) into what PROJ reads and writes for them. */
+struct CrsPair {
+  PjPtr src;
+  PjPtr dst;
+  bool swap_in = false;
+  bool swap_out = false;
 };
 
-struct CachedOperation {
-  OperationKey key;
-  PjPtr op;
-  int swap_in = 0;
-  int swap_out = 0;
+struct Operation {
+  PjPtr pj;
+  bool swap_in = false;
+  bool swap_out = false;
 };
 
 /*
@@ -60,15 +59,26 @@ struct CachedOperation {
  * in the list, which is what makes a per-point choice cheap after the first.
  */
 struct StrictSelection {
-  std::string src;
-  std::string dst;
   PJ_CONTEXT* ctx = nullptr;
   ObjListPtr list;
   int count = 0;
-  int swap_in = 0;
+  bool swap_in = false;
   /* Per candidate: -1 not checked yet, 0 runnable, 1 needs an unmounted grid. */
   std::vector<signed char> missing;
 };
+
+/* What has been worked out for one (src, dst). Each part is filled on first use. */
+struct PairState {
+  std::string src;
+  std::string dst;
+  Operation strict_op;
+  Operation ballpark_op;
+  StrictSelection selection;
+};
+
+/* Building an operation costs milliseconds and running one well under a
+   microsecond, so a caller alternating between a few pairs must not rebuild. */
+constexpr std::size_t kMaxPairs = 8;
 
 /* ctx is declared first so it is destroyed last: calling proj_destroy on a PJ
    after its PJ_CONTEXT has been destroyed is undefined. */
@@ -81,8 +91,8 @@ struct WrapperState {
   ContextPtr catalog_ctx;
   std::string data_dir;
   std::string catalog_dir;
-  CachedOperation cached;
-  StrictSelection strict;
+  /* Most recently used first. */
+  std::list<PairState> pairs;
   /* JSON of the last strict refusal for a missing grid (pw_last_missing). */
   std::string last_missing;
 };
@@ -92,14 +102,29 @@ WrapperState& state() {
   return instance;
 }
 
-void apply_data_dir(PJ_CONTEXT* ctx, const std::string& data_dir) {
-  if (data_dir.empty()) return;
+/* False when the directory holds no database PROJ can open. */
+bool apply_data_dir(PJ_CONTEXT* ctx, const std::string& data_dir) {
+  if (data_dir.empty()) return true;
 
   const char* paths[1] = {data_dir.c_str()};
   proj_context_set_search_paths(ctx, 1, paths);
 
   const std::string db_path = data_dir + "/proj.db";
-  proj_context_set_database_path(ctx, db_path.c_str(), nullptr, nullptr);
+  return proj_context_set_database_path(ctx, db_path.c_str(), nullptr, nullptr) != 0;
+}
+
+PairState& pair_state(const char* src, const char* dst) {
+  std::list<PairState>& pairs = state().pairs;
+  for (auto it = pairs.begin(); it != pairs.end(); ++it) {
+    if (it->src != src || it->dst != dst) continue;
+    pairs.splice(pairs.begin(), pairs, it);
+    return pairs.front();
+  }
+  if (pairs.size() >= kMaxPairs) pairs.pop_back();
+  pairs.emplace_front();
+  pairs.front().src = src;
+  pairs.front().dst = dst;
+  return pairs.front();
 }
 
 /* Mounted grids first, so a grid present in both resolves to the real file. */
@@ -119,16 +144,29 @@ void apply_catalog_dir(PJ_CONTEXT* ctx) {
  * datum and projection, but no area of use, which changes the operation PROJ
  * picks for a 3D source.
  */
+bool starts_with(const char* text, const char* prefix) {
+  return std::strncmp(text, prefix, std::strlen(prefix)) == 0;
+}
+
+/* PROJ reads a bare "+proj=..." as a conversion; cs2cs reads it as a CRS. Same
+   rule as pj_add_type_crs_if_needed (crs_to_crs.cpp), which is not exported. */
+PJ* create_crs_as_cs2cs(PJ_CONTEXT* ctx, const char* text) {
+  const bool proj_string = starts_with(text, "proj=") || starts_with(text, "+proj=") ||
+                           starts_with(text, "+init=") || starts_with(text, "+title=");
+  if (!proj_string || std::strstr(text, "type=crs")) return proj_create(ctx, text);
+  return proj_create(ctx, (std::string(text) + " +type=crs").c_str());
+}
+
 constexpr char kGdalWkt1Prefix[] = "GDALWKT1:";
 constexpr char k3dPrefix[] = "3D:";
 
 PJ* create_crs(PJ_CONTEXT* ctx, const char* text) {
   const std::size_t prefix = sizeof(kGdalWkt1Prefix) - 1;
-  if (std::strncmp(text, kGdalWkt1Prefix, prefix) != 0) return proj_create(ctx, text);
+  if (!starts_with(text, kGdalWkt1Prefix)) return create_crs_as_cs2cs(ctx, text);
   text += prefix;
-  const bool promote = std::strncmp(text, k3dPrefix, sizeof(k3dPrefix) - 1) == 0;
+  const bool promote = starts_with(text, k3dPrefix);
   if (promote) text += sizeof(k3dPrefix) - 1;
-  const PjPtr parsed(proj_create(ctx, text));
+  const PjPtr parsed(create_crs_as_cs2cs(ctx, text));
   if (!parsed) return nullptr;
   const char* options[] = {"MULTILINE=NO", nullptr};
   const char* wkt = proj_as_wkt(ctx, parsed.get(), PJ_WKT1_GDAL, options);
@@ -166,86 +204,124 @@ PjPtr crs_get_horizontal_2d(PJ_CONTEXT* ctx, PJ* crs) {
   }
 }
 
-/* Check if a CRS axis order is north,east (lat first). */
-bool crs_is_north_east(PJ_CONTEXT* ctx, PJ* crs) {
-  if (!crs) return false;
-
-  PjPtr horizontal;
-  PJ* target = crs;
-  if (proj_get_type(crs) == PJ_TYPE_COMPOUND_CRS) {
-    horizontal = PjPtr(proj_crs_get_sub_crs(ctx, crs, 0));
-    if (horizontal) target = horizontal.get();
+/* Name and abbreviation of the first axis; empty when there is none. */
+std::string first_axis(PJ_CONTEXT* ctx, const PJ* crs) {
+  const PjPtr cs(proj_crs_get_coordinate_system(ctx, crs));
+  const char* name = nullptr;
+  const char* abbreviation = nullptr;
+  if (!cs || !proj_cs_get_axis_info(ctx, cs.get(), 0, &name, &abbreviation, nullptr, nullptr,
+                                    nullptr, nullptr, nullptr)) {
+    return "";
   }
-
-  const PjPtr cs(proj_crs_get_coordinate_system(ctx, target));
-  if (!cs) return false;
-
-  const char* dir0 = nullptr;
-  const char* dir1 = nullptr;
-  return proj_cs_get_axis_count(ctx, cs.get()) >= 2 &&
-         proj_cs_get_axis_info(ctx, cs.get(), 0, nullptr, nullptr, &dir0,
-                               nullptr, nullptr, nullptr, nullptr) &&
-         proj_cs_get_axis_info(ctx, cs.get(), 1, nullptr, nullptr, &dir1,
-                               nullptr, nullptr, nullptr, nullptr) &&
-         dir0 && dir1 && std::strcmp(dir0, "north") == 0 &&
-         std::strcmp(dir1, "east") == 0;
+  return std::string(name ? name : "") + "|" + (abbreviation ? abbreviation : "");
 }
 
-struct CrsPair {
-  PjPtr src;
-  PjPtr dst;
-  int swap_in = 0;
-  int swap_out = 0;
-};
+/* Whether the CRS puts latitude or northing first. PROJ decides, by whether it
+   would reorder the axes for display: on a polar CRS both axes point the same
+   way, so their directions do not tell. */
+bool crs_is_north_east(PJ_CONTEXT* ctx, PJ* crs) {
+  const PjPtr horizontal = crs_get_horizontal_2d(ctx, crs);
+  if (!horizontal) return false;
+  const PjPtr shown(proj_normalize_for_visualization(ctx, horizontal.get()));
+  return shown && first_axis(ctx, shown.get()) != first_axis(ctx, horizontal.get());
+}
+
+/* cs2cs's is3DCRS. */
+bool crs_is_3d(PJ_CONTEXT* ctx, const PJ* crs) {
+  switch (proj_get_type(crs)) {
+    case PJ_TYPE_COMPOUND_CRS:
+    case PJ_TYPE_GEOGRAPHIC_3D_CRS:
+      return true;
+    case PJ_TYPE_GEODETIC_CRS:
+    case PJ_TYPE_PROJECTED_CRS:
+    case PJ_TYPE_DERIVED_PROJECTED_CRS: {
+      const PjPtr cs(proj_crs_get_coordinate_system(ctx, crs));
+      return cs && proj_cs_get_axis_count(ctx, cs.get()) == 3;
+    }
+    default:
+      return false;
+  }
+}
+
+/* Letters and digits only, case folded, so "WGS84" names "WGS 84". */
+std::string name_key(const char* name) {
+  std::string key;
+  for (const char* p = name ? name : ""; *p != '\0'; ++p) {
+    const unsigned char c = static_cast<unsigned char>(*p);
+    if (std::isalnum(c)) key.push_back(static_cast<char>(std::tolower(c)));
+  }
+  return key;
+}
+
+/* cs2cs promotes a 2D CRS given by name when the other side is 3D and the
+   database has its 3D version, so "WGS 84 + EGM96 height" to "WGS 84" yields
+   an ellipsoidal height. One given by code stays as written. */
+void promote_if_named(PJ_CONTEXT* ctx, const char* text, PjPtr* crs, const PJ* other) {
+  if (!crs_is_3d(ctx, other) || crs_is_3d(ctx, crs->get())) return;
+  if (!proj_get_id_code(crs->get(), 0)) return;
+  if (name_key(text) != name_key(proj_get_name(crs->get()))) return;
+  PjPtr promoted(proj_crs_promote_to_3D(ctx, nullptr, crs->get()));
+  if (promoted && proj_get_id_code(promoted.get(), 0)) *crs = std::move(promoted);
+}
+
+/* Whether PROJ answers a vertical-only target for this source with latitude
+   first. It leaves x,y in the source CRS, or in the geographic CRS under a
+   projected one. */
+bool beside_vertical_is_north_east(PJ_CONTEXT* ctx, PJ* src) {
+  const PjPtr horizontal = crs_get_horizontal_2d(ctx, src);
+  if (!horizontal || proj_get_type(horizontal.get()) != PJ_TYPE_PROJECTED_CRS) {
+    return crs_is_north_east(ctx, src);
+  }
+  const PjPtr base(proj_get_source_crs(ctx, horizontal.get()));
+  return crs_is_north_east(ctx, base.get());
+}
+
+/* parse_pair: the two CRS exactly as cs2cs would hand them to PROJ. */
+bool parse_pair(PJ_CONTEXT* ctx, const char* src, const char* dst, CrsPair* out) {
+  out->src.reset(create_crs(ctx, src));
+  out->dst.reset(create_crs(ctx, dst));
+  if (!out->src || !out->dst) return false;
+  promote_if_named(ctx, src, &out->src, out->dst.get());
+  promote_if_named(ctx, dst, &out->dst, out->src.get());
+
+  const bool src_vertical = proj_get_type(out->src.get()) == PJ_TYPE_VERTICAL_CRS;
+  const bool dst_vertical = proj_get_type(out->dst.get()) == PJ_TYPE_VERTICAL_CRS;
+  out->swap_in = crs_is_north_east(ctx, src_vertical ? out->dst.get() : out->src.get());
+  out->swap_out = dst_vertical ? beside_vertical_is_north_east(ctx, out->src.get())
+                               : crs_is_north_east(ctx, out->dst.get());
+  return true;
+}
 
 /*
- * resolve_crs_pair: parse src/dst CRS strings, compute axis-swap flags,
- * promote vertical-only to compound CRS so operation selection works.
+ * complete_pair: give a vertical-only side the horizontal CRS of the other
+ * side. PROJ has no operation from EPSG:6695 to EPSG:6667, and cs2cs refuses
+ * it; answering is a deliberate extension of ours, for callers to use only
+ * where PROJ offers nothing for the pair as written and only with an accurate
+ * operation.
+ *
+ * The other side must carry a height itself. Pairing a 2D source with a
+ * vertical target would describe the unknown height as already being in the
+ * target, and PROJ would pass it through and call that accurate.
  */
-bool resolve_crs_pair(PJ_CONTEXT* ctx, const char* src, const char* dst,
-                      CrsPair* out) {
-  PjPtr src_crs(create_crs(ctx, src));
-  PjPtr dst_crs(create_crs(ctx, dst));
-  if (!src_crs || !dst_crs) return false;
+bool complete_pair(PJ_CONTEXT* ctx, const CrsPair& written, CrsPair* out) {
+  PJ* const src = written.src.get();
+  PJ* const dst = written.dst.get();
+  const bool src_vertical = proj_get_type(src) == PJ_TYPE_VERTICAL_CRS;
+  const bool dst_vertical = proj_get_type(dst) == PJ_TYPE_VERTICAL_CRS;
+  if (src_vertical == dst_vertical) return false;
 
-  PJ_TYPE src_type = proj_get_type(src_crs.get());
-  PJ_TYPE dst_type = proj_get_type(dst_crs.get());
+  PJ* const whole = src_vertical ? dst : src;
+  if (!crs_is_3d(ctx, whole)) return false;
+  const PjPtr horizontal = crs_get_horizontal_2d(ctx, whole);
+  if (!horizontal) return false;
+  PjPtr completed(proj_create_compound_crs(ctx, "completed", horizontal.get(),
+                                           src_vertical ? src : dst));
+  if (!completed) return false;
 
-  /* Vertical-only on src side: build compound (other_horiz + vertical). */
-  if (src_type == PJ_TYPE_VERTICAL_CRS && dst_type != PJ_TYPE_VERTICAL_CRS) {
-    const PjPtr horizontal = crs_get_horizontal_2d(ctx, dst_crs.get());
-    if (horizontal) {
-      PjPtr compound(proj_create_compound_crs(ctx, "src+vert", horizontal.get(),
-                                              src_crs.get()));
-      if (compound) {
-        src_crs = std::move(compound);
-        src_type = proj_get_type(src_crs.get());
-      }
-    }
-  }
-  /* Vertical-only on dst side: build compound similarly. */
-  if (dst_type == PJ_TYPE_VERTICAL_CRS && src_type != PJ_TYPE_VERTICAL_CRS) {
-    const PjPtr horizontal = crs_get_horizontal_2d(ctx, src_crs.get());
-    if (horizontal) {
-      PjPtr compound(proj_create_compound_crs(ctx, "dst+vert", horizontal.get(),
-                                              dst_crs.get()));
-      if (compound) {
-        dst_crs = std::move(compound);
-        dst_type = proj_get_type(dst_crs.get());
-      }
-    }
-  }
-
-  out->swap_in = crs_is_north_east(ctx, src_crs.get()) ? 1 : 0;
-  out->swap_out = crs_is_north_east(ctx, dst_crs.get()) ? 1 : 0;
-
-  /* If one side is vertical-only (rare after compound promotion), inherit
-     horizontal axis order from the other. */
-  if (dst_type == PJ_TYPE_VERTICAL_CRS) out->swap_out = out->swap_in;
-  if (src_type == PJ_TYPE_VERTICAL_CRS) out->swap_in = out->swap_out;
-
-  out->src = std::move(src_crs);
-  out->dst = std::move(dst_crs);
+  PjPtr other(proj_clone(ctx, whole));
+  out->src = std::move(src_vertical ? completed : other);
+  out->dst = std::move(src_vertical ? other : completed);
+  out->swap_in = out->swap_out = crs_is_north_east(ctx, whole);
   return true;
 }
 
@@ -355,7 +431,7 @@ ObjListPtr list_operations(PJ_CONTEXT* ctx, PJ* src_crs, PJ* dst_crs,
 }
 
 /*
- * ensure_strict_selection: list the candidates strict mode chooses from.
+ * ensure_selection: list the candidates strict mode chooses from.
  *
  * With a catalog these are the operations native PROJ keeps when every grid
  * the Data Origin carries is on disk, so strict picks exactly what cs2cs would
@@ -365,35 +441,34 @@ ObjListPtr list_operations(PJ_CONTEXT* ctx, PJ* src_crs, PJ* dst_crs,
  * counts, so what is missing is still reported rather than worked around.
  *
  * The CRS are taken as written first, like prepare_operation.
+ *
+ * Returns 0, or the pw_transform code for the failure.
  */
-bool ensure_strict_selection(const char* src, const char* dst, int* out_code) {
+int ensure_selection(PairState* pair) {
   WrapperState& s = state();
-  StrictSelection& sel = s.strict;
-  if (sel.list && sel.src == src && sel.dst == dst) return true;
-  sel.list.reset();
-  sel.count = 0;
-  sel.missing.clear();
+  if (pair->selection.list) return 0;
 
-  CrsPair pair;
-  if (!resolve_crs_pair(s.ctx.get(), src, dst, &pair)) {
-    *out_code = 3;
-    return false;
-  }
-
+  int code = 6;
   const auto try_list = [&](PJ_CONTEXT* ctx, PROJ_GRID_AVAILABILITY_USE use) {
-    const PjPtr src_crs(create_crs(ctx, src));
-    const PjPtr dst_crs(create_crs(ctx, dst));
-    ObjListPtr list = list_operations(ctx, src_crs.get(), dst_crs.get(), use);
+    CrsPair crs;
+    if (!parse_pair(ctx, pair->src.c_str(), pair->dst.c_str(), &crs)) {
+      code = 3;
+      return false;
+    }
+    ObjListPtr list = list_operations(ctx, crs.src.get(), crs.dst.get(), use);
     if (!list || proj_list_get_count(list.get()) <= 0) {
-      CrsPair promoted;
-      if (resolve_crs_pair(ctx, src, dst, &promoted)) {
-        list = list_operations(ctx, promoted.src.get(), promoted.dst.get(), use);
+      CrsPair completed;
+      if (complete_pair(ctx, crs, &completed)) {
+        list = list_operations(ctx, completed.src.get(), completed.dst.get(), use);
       }
     }
     if (!list || proj_list_get_count(list.get()) <= 0) return false;
+    StrictSelection& sel = pair->selection;
     sel.ctx = ctx;
     sel.count = proj_list_get_count(list.get());
     sel.list = std::move(list);
+    sel.swap_in = crs.swap_in;
+    sel.missing.assign(static_cast<std::size_t>(sel.count), -1);
     return true;
   };
 
@@ -402,21 +477,12 @@ bool ensure_strict_selection(const char* src, const char* dst, int* out_code) {
        try_list(s.catalog_ctx.get(),
                 PROJ_GRID_AVAILABILITY_DISCARD_OPERATION_IF_MISSING_GRID)) ||
       try_list(s.ctx.get(), PROJ_GRID_AVAILABILITY_IGNORED);
-  if (!listed) {
-    *out_code = 6;
-    return false;
-  }
-  sel.src = src;
-  sel.dst = dst;
-  sel.swap_in = pair.swap_in;
-  sel.missing.assign(static_cast<std::size_t>(sel.count), -1);
-  return true;
+  return listed ? 0 : code;
 }
 
 /* The candidate PROJ would run at (x, y) (JS axis order), or 0 without a
    point or when no candidate's area holds it. */
-int strict_index(double x, double y, bool has_coord) {
-  const StrictSelection& sel = state().strict;
+int strict_index(const StrictSelection& sel, double x, double y, bool has_coord) {
   if (!has_coord || sel.count <= 1) return 0;
   const double sx = sel.swap_in ? y : x;
   const double sy = sel.swap_in ? x : y;
@@ -428,8 +494,7 @@ int strict_index(double x, double y, bool has_coord) {
 /* Calls visit(short, full, package, url, available, file_name, mounted) for
    each grid of candidate `index`. */
 template <typename Visit>
-void for_each_strict_grid(int index, Visit visit) {
-  const StrictSelection& sel = state().strict;
+void for_each_strict_grid(const StrictSelection& sel, int index, Visit visit) {
   const PjPtr op(proj_list_get(sel.ctx, sel.list.get(), index));
   if (!op) return;
   const int grid_count = proj_coordoperation_get_grid_used_count(sel.ctx, op.get());
@@ -453,14 +518,13 @@ void for_each_strict_grid(int index, Visit visit) {
   }
 }
 
-bool strict_candidate_missing(int index) {
-  StrictSelection& sel = state().strict;
-  signed char& known = sel.missing[static_cast<std::size_t>(index)];
+bool strict_candidate_missing(StrictSelection* sel, int index) {
+  signed char& known = sel->missing[static_cast<std::size_t>(index)];
   if (known < 0) {
     known = 0;
-    for_each_strict_grid(index, [&](const char*, const char*, const char*,
-                                    const char*, const std::string&,
-                                    bool mounted) {
+    for_each_strict_grid(*sel, index, [&](const char*, const char*, const char*,
+                                          const char*, const std::string&,
+                                          bool mounted) {
       if (!mounted) known = 1;
     });
   }
@@ -473,12 +537,12 @@ bool strict_candidate_missing(int index) {
  * accurate operation, 3 CRS failure). On 5, last_missing names the grids and
  * the point so a host can fetch them and retry.
  */
-int strict_check_point(const char* src, const char* dst, double x, double y,
-                       bool has_coord) {
-  int code = 3;
-  if (!ensure_strict_selection(src, dst, &code)) return code;
-  const int index = strict_index(x, y, has_coord);
-  if (!strict_candidate_missing(index)) return 0;
+int strict_check_point(PairState* pair, double x, double y, bool has_coord) {
+  const int code = ensure_selection(pair);
+  if (code != 0) return code;
+  StrictSelection& sel = pair->selection;
+  const int index = strict_index(sel, x, y, has_coord);
+  if (!strict_candidate_missing(&sel, index)) return 0;
 
   WrapperState& s = state();
   s.last_missing = "{\"x\":";
@@ -490,9 +554,9 @@ int strict_check_point(const char* src, const char* dst, double x, double y,
   s.last_missing += has_coord ? buffer : "null";
   s.last_missing += ",\"grids\":[";
   bool first = true;
-  for_each_strict_grid(index, [&](const char*, const char*, const char*,
-                                  const char*, const std::string& name,
-                                  bool mounted) {
+  for_each_strict_grid(sel, index, [&](const char*, const char*, const char*,
+                                       const char*, const std::string& name,
+                                       bool mounted) {
     if (mounted) return;
     if (!first) s.last_missing.push_back(',');
     append_json_string(&s.last_missing, name.c_str());
@@ -503,8 +567,8 @@ int strict_check_point(const char* src, const char* dst, double x, double y,
 }
 
 /*
- * prepare_operation: return the cached operation for this call, resolving it
- * when the key changed. On failure *out_code holds the pw_transform code.
+ * prepare_operation: return the pair's operation for this mode, building it on
+ * first use. On failure returns null and *out_code holds the pw_transform code.
  *
  * Selection is delegated to proj_create_crs_to_crs_from_pj, which is what
  * cs2cs uses, rather than picked here from proj_create_operations. Hand-rolled
@@ -525,8 +589,7 @@ int strict_check_point(const char* src, const char* dst, double x, double y,
  * grids (trans.cpp). Reimplementing that is not worth it, and any divergence
  * shows up as wrong coordinates rather than an error.
  *
- * Because PROJ chooses per point, the cache key is only
- * (src, dst, allow_ballpark) — no coordinate cell.
+ * Because PROJ chooses per point, one operation serves every point of the pair.
  *
  * Pipeline differs based on whether either CRS is vertical/compound:
  *   - has vertical: keep the raw op, manual axis swap (this avoids
@@ -538,111 +601,71 @@ int strict_check_point(const char* src, const char* dst, double x, double y,
  *     direction strings are "north" and our crs_is_north_east heuristic
  *     would otherwise misclassify them.
  */
-const CachedOperation* prepare_operation(const char* src, const char* dst,
-                                         bool allow_ballpark, int* out_code) {
-  WrapperState& s = state();
-  if (!s.ctx) {
+const Operation* prepare_operation(PairState* pair, bool allow_ballpark, int* out_code) {
+  Operation& op = allow_ballpark ? pair->ballpark_op : pair->strict_op;
+  if (op.pj) return &op;
+
+  PJ_CONTEXT* const ctx = state().ctx.get();
+  CrsPair crs;
+  if (!parse_pair(ctx, pair->src.c_str(), pair->dst.c_str(), &crs)) {
     *out_code = 3;
     return nullptr;
   }
 
-  OperationKey key;
-  key.src = src;
-  key.dst = dst;
-  key.allow_ballpark = allow_ballpark;
-
-  if (s.cached.op && s.cached.key == key) return &s.cached;
-  s.cached.op.reset();
-
-  CrsPair pair;
-  if (!resolve_crs_pair(s.ctx.get(), src, dst, &pair)) {
-    *out_code = 3;
-    return nullptr;
-  }
-
-  /* Strict refuses up front when no accurate operation exists at all (6).
-     Whether the one it wants is runnable depends on the point, so that is
-     checked per point in transform_point. */
-  if (!allow_ballpark && !ensure_strict_selection(src, dst, out_code)) {
-    return nullptr;
-  }
-
-  /* Prefer the CRS as written, which is what cs2cs hands to PROJ. Passing the
-     compound that resolve_crs_pair promotes a vertical-only side into changes
-     which operation PROJ picks: EPSG:6667 -> EPSG:6695 at Naha then loses its
-     height correction entirely.
-
-     The promotion is still needed in the other direction. PROJ cannot form an
-     operation from a vertical-only source to a geographic CRS at all — cs2cs
-     simply refuses EPSG:6695 -> EPSG:6667 — and supporting that inverse is a
-     deliberate extension of ours. So fall back to the promoted pair only when
-     PROJ produces nothing from the CRS as written. */
-  const char* strict_options[] = {"ALLOW_BALLPARK=NO", nullptr};
-  const char* const* options = allow_ballpark ? nullptr : strict_options;
-
-  PjPtr raw;
-  const PjPtr src_as_written(create_crs(s.ctx.get(), src));
-  const PjPtr dst_as_written(create_crs(s.ctx.get(), dst));
-  if (src_as_written && dst_as_written) {
-    raw.reset(proj_create_crs_to_crs_from_pj(s.ctx.get(), src_as_written.get(),
-                                             dst_as_written.get(), nullptr,
-                                             options));
-  }
+  const char* accurate_only[] = {"ALLOW_BALLPARK=NO", nullptr};
+  PjPtr raw(proj_create_crs_to_crs_from_pj(ctx, crs.src.get(), crs.dst.get(), nullptr,
+                                           allow_ballpark ? nullptr : accurate_only));
   if (!raw) {
-    raw.reset(proj_create_crs_to_crs_from_pj(
-        s.ctx.get(), pair.src.get(), pair.dst.get(), nullptr, options));
+    CrsPair completed;
+    if (complete_pair(ctx, crs, &completed)) {
+      raw.reset(proj_create_crs_to_crs_from_pj(ctx, completed.src.get(), completed.dst.get(),
+                                               nullptr, accurate_only));
+      crs = std::move(completed);
+    }
   }
   if (!raw) {
     *out_code = 3;
     return nullptr;
   }
 
-  if (crs_has_vertical(pair.src.get()) || crs_has_vertical(pair.dst.get())) {
-    s.cached.op = std::move(raw);
-    s.cached.swap_in = pair.swap_in;
-    s.cached.swap_out = pair.swap_out;
+  if (crs_has_vertical(crs.src.get()) || crs_has_vertical(crs.dst.get())) {
+    op.swap_in = crs.swap_in;
+    op.swap_out = crs.swap_out;
   } else {
-    PjPtr normalized(proj_normalize_for_visualization(s.ctx.get(), raw.get()));
-    if (!normalized) {
+    raw.reset(proj_normalize_for_visualization(ctx, raw.get()));
+    if (!raw) {
       *out_code = 3;
       return nullptr;
     }
-    s.cached.op = std::move(normalized);
-    s.cached.swap_in = 0;
-    s.cached.swap_out = 0;
   }
-  s.cached.key = std::move(key);
-  return &s.cached;
+  op.pj = std::move(raw);
+  return &op;
 }
 
-int transform_point(const char* src, const char* dst, bool allow_ballpark,
-                    double* x, double* y, double* z) {
-  int code = 3;
-  const CachedOperation* entry =
-      prepare_operation(src, dst, allow_ballpark, &code);
-  if (!entry) return code;
-
+/* A pw_transform code; 0 leaves the result in x, y, z. */
+int transform_point(PairState* pair, bool allow_ballpark, double* x, double* y, double* z) {
   /* PROJ drops candidates whose grids are not mounted and quietly runs a less
      accurate one, so strict checks the point against what it would run with
-     the whole catalog present (5 means: fetch last_missing and retry). */
+     the whole catalog present (5 means: fetch last_missing and retry). It comes
+     before building the operation, which fails outright, and looks like a bad
+     CRS, when every candidate needs an unmounted grid. */
+  int code = 3;
   if (!allow_ballpark) {
-    const int strict_code = strict_check_point(src, dst, *x, *y, true);
-    if (strict_code != 0) return strict_code;
+    code = strict_check_point(pair, *x, *y, true);
+    if (code != 0) return code;
   }
+  const Operation* op = prepare_operation(pair, allow_ballpark, &code);
+  if (!op) return code;
 
-  const double in_x = entry->swap_in ? *y : *x;
-  const double in_y = entry->swap_in ? *x : *y;
+  const PJ_COORD result = proj_trans(
+      op->pj.get(), PJ_FWD,
+      proj_coord(op->swap_in ? *y : *x, op->swap_in ? *x : *y, z ? *z : 0.0, HUGE_VAL));
+  /* HUGE_VAL is the failure signal, as in cs2cs. errno is not: when a candidate
+     fails and proj_trans goes on to answer with a fallback, it stays set. */
+  if (result.xyz.x == HUGE_VAL) return 4;
 
-  /* PROJ keeps errno on the PJ until something overwrites it, and this op
-     outlives the call, so a previous point's failure would be read as this
-     point's failure. */
-  proj_errno_reset(entry->op.get());
-  const PJ_COORD result = proj_trans(entry->op.get(), PJ_FWD,
-                                     proj_coord(in_x, in_y, z ? *z : 0.0, HUGE_VAL));
-  if (proj_errno(entry->op.get()) != 0) return 4;
-
-  *x = entry->swap_out ? result.xyz.y : result.xyz.x;
-  *y = entry->swap_out ? result.xyz.x : result.xyz.y;
+  *x = op->swap_out ? result.xyz.y : result.xyz.x;
+  *y = op->swap_out ? result.xyz.x : result.xyz.y;
   if (z) *z = result.xyz.z;
   return 0;
 }
@@ -657,124 +680,42 @@ int pw_init(const char* data_dir) {
   if (!s.ctx) return 1;
 
   s.data_dir = data_dir ? data_dir : "";
-  apply_data_dir(s.ctx.get(), s.data_dir);
+  if (!apply_data_dir(s.ctx.get(), s.data_dir)) {
+    s.ctx.reset();
+    return 2;
+  }
   return 0;
 }
 
 char* pw_grids_needed(const char* src, const char* dst, double x, double y,
-                      int discard_missing, int* out_status) {
+                      int* out_status) {
   if (!out_status) return nullptr;
   *out_status = -1;
+  if (!src || !dst || !state().ctx) return nullptr;
 
-  WrapperState& s = state();
-  if (!src || !dst || !s.ctx) return nullptr;
-
-  CrsPair pair;
-  if (!resolve_crs_pair(s.ctx.get(), src, dst, &pair)) {
-    *out_status = -2;
+  PairState& pair = pair_state(src, dst);
+  const int code = ensure_selection(&pair);
+  if (code != 0) {
+    *out_status = code == 6 ? -3 : -2;
     return nullptr;
   }
 
   const bool has_coord = !std::isnan(x) && !std::isnan(y);
-
-  /* discard_missing=0 reports the operation strict mode wants at the point,
-     so what it lists is exactly what a strict transform there will need.
-     Grids not mounted carry their file name (the Manifest key) as fullName. */
-  if (!discard_missing) {
-    int code = 3;
-    if (!ensure_strict_selection(src, dst, &code)) {
-      *out_status = code == 6 ? -3 : -2;
-      return nullptr;
-    }
-    std::vector<std::string> seen;
-    std::string json = "[";
-    for_each_strict_grid(
-        strict_index(x, y, has_coord),
-        [&](const char* short_name, const char* full_name,
-            const char* package_name, const char* url, const std::string& name,
-            bool mounted) {
-          if (!short_name || contains(seen, short_name)) return;
-          append_grid(&json, seen.empty(), short_name,
-                      mounted ? full_name : name.c_str(), package_name, url,
-                      mounted ? 1 : 0);
-          seen.emplace_back(short_name);
-        });
-    json.push_back(']');
-    char* result = duplicate(json);
-    if (!result) return nullptr;
-    *out_status = 0;
-    return result;
-  }
-
-  /* discard_missing=1: the union of grids referenced by the top-N
-     IGNORED-mode candidates. PROJ's plain DISCARD_MISSING mode would only see
-     currently-mounted grids, so it can't help us discover what to fetch. */
-  ObjListPtr candidates;
-  int candidate_count = 0;
-  {
-    const FactoryContextPtr factory(
-        proj_create_operation_factory_context(s.ctx.get(), nullptr));
-    if (factory) {
-      proj_operation_factory_context_set_grid_availability_use(
-          s.ctx.get(), factory.get(), PROJ_GRID_AVAILABILITY_IGNORED);
-      proj_operation_factory_context_set_spatial_criterion(
-          s.ctx.get(), factory.get(), PROJ_SPATIAL_CRITERION_PARTIAL_INTERSECTION);
-      proj_operation_factory_context_set_allow_ballpark_transformations(
-          s.ctx.get(), factory.get(), 0);
-      candidates.reset(proj_create_operations(s.ctx.get(), pair.src.get(),
-                                              pair.dst.get(), factory.get()));
-      if (candidates) candidate_count = proj_list_get_count(candidates.get());
-    }
-    if (!candidates) {
-      *out_status = -2;
-      return nullptr;
-    }
-  }
-
-  /* Up to N candidates' grids, deduped by shortName. */
-  constexpr int kMaxCandidates = 8;
-  if (candidate_count > kMaxCandidates) candidate_count = kMaxCandidates;
-
-  /* The names PROJ reports are owned by the operation they came from, so they
-     are copied before that operation is destroyed. */
   std::vector<std::string> seen;
   std::string json = "[";
-
-  const auto append_grids_of = [&](PJ* operation) {
-    const int grid_count =
-        proj_coordoperation_get_grid_used_count(s.ctx.get(), operation);
-    for (int i = 0; i < grid_count; ++i) {
-      const char* short_name = nullptr;
-      const char* full_name = nullptr;
-      const char* package_name = nullptr;
-      const char* url = nullptr;
-      int direct_download = 0;
-      int open_license = 0;
-      int available = 0;
-      if (!proj_coordoperation_get_grid_used(
-              s.ctx.get(), operation, i, &short_name, &full_name, &package_name,
-              &url, &direct_download, &open_license, &available)) {
-        continue;
-      }
-      if (!short_name || contains(seen, short_name)) continue;
-
-      append_grid(&json, seen.empty(), short_name, full_name, package_name, url,
-                  available);
-      seen.emplace_back(short_name);
-    }
-  };
-
-  for (int i = 0; i < candidate_count; ++i) {
-    const PjPtr candidate(proj_list_get(s.ctx.get(), candidates.get(), i));
-    if (!candidate) continue;
-    append_grids_of(candidate.get());
-  }
-
+  for_each_strict_grid(
+      pair.selection, strict_index(pair.selection, x, y, has_coord),
+      [&](const char* short_name, const char* full_name, const char* package_name,
+          const char* url, const std::string& name, bool mounted) {
+        if (!short_name || contains(seen, short_name)) return;
+        append_grid(&json, seen.empty(), short_name, mounted ? full_name : name.c_str(),
+                    package_name, url, mounted ? 1 : 0);
+        seen.emplace_back(short_name);
+      });
   json.push_back(']');
 
   char* result = duplicate(json);
   if (!result) return nullptr;
-
   *out_status = 0;
   return result;
 }
@@ -800,32 +741,26 @@ char* pw_describe(const char* src, const char* dst, double x, double y,
      an accuracy yields nothing. Only after a transform does PROJ know which
      alternative applied at this point, which is also the honest answer to
      "what would a transform here do". */
-  double px = x;
-  double py = y;
-  double pz = 0.0;
-  const bool has_coord = !std::isnan(x) && !std::isnan(y);
-  if (has_coord) {
-    const int code = transform_point(src, dst, allow_ballpark != 0, &px, &py, &pz);
+  PairState& pair = pair_state(src, dst);
+  if (!std::isnan(x) && !std::isnan(y)) {
+    double px = x;
+    double py = y;
+    double pz = 0.0;
+    const int code = transform_point(&pair, allow_ballpark != 0, &px, &py, &pz);
     if (code != 0 && code != 4) {
       *out_status = -2;
       return nullptr;
     }
-  } else {
-    int code = 0;
-    if (!prepare_operation(src, dst, allow_ballpark != 0, &code)) {
-      *out_status = -2;
-      return nullptr;
-    }
   }
-
-  const CachedOperation* entry = &state().cached;
-  if (!entry->op) {
+  int code = 0;
+  const Operation* op = prepare_operation(&pair, allow_ballpark != 0, &code);
+  if (!op) {
     *out_status = -2;
     return nullptr;
   }
 
-  const PjPtr used(proj_trans_get_last_used_operation(entry->op.get()));
-  PJ* described = used ? used.get() : entry->op.get();
+  const PjPtr used(proj_trans_get_last_used_operation(op->pj.get()));
+  PJ* described = used ? used.get() : op->pj.get();
 
   const char* name = proj_get_name(described);
   const double accuracy = proj_coordoperation_get_accuracy(s.ctx.get(), described);
@@ -849,7 +784,7 @@ char* pw_describe(const char* src, const char* dst, double x, double y,
   /* Reuse the enumeration so the grid shape matches pw_grids_needed exactly;
      a caller comparing the two should never see two spellings of one grid. */
   int grid_status = 0;
-  char* grids = pw_grids_needed(src, dst, x, y, 0, &grid_status);
+  char* grids = pw_grids_needed(src, dst, x, y, &grid_status);
   if (grids && grid_status == 0) {
     json += grids;
   } else {
@@ -990,15 +925,18 @@ char* pw_list_crs(double lon, double lat, int kinds, const char* authorities,
   return result;
 }
 
-int pw_strict_check(const char* src, const char* dst, double x, double y) {
-  WrapperState& s = state();
-  if (!src || !dst) return -1;
-  if (!s.ctx) return -2;
+int pw_missing_grids(const char* src, const char* dst, const double* xyz, int count) {
+  if (!src || !dst || count < 0 || (count > 0 && !xyz)) return 2;
+  if (!state().ctx) return 3;
 
-  const bool has_coord = !std::isnan(x) && !std::isnan(y);
-  const int code = strict_check_point(src, dst, x, y, has_coord);
-  if (code == 3) return -2;
-  return code == 0 ? 1 : 0;
+  PairState& pair = pair_state(src, dst);
+  if (count == 0) return strict_check_point(&pair, 0.0, 0.0, false);
+  for (int i = 0; i < count; ++i) {
+    const double* point = xyz + static_cast<std::ptrdiff_t>(i) * 3;
+    const int code = strict_check_point(&pair, point[0], point[1], true);
+    if (code != 0) return code;
+  }
+  return 0;
 }
 
 int pw_set_grid_catalog(const char* dir, const char* names) {
@@ -1021,7 +959,7 @@ int pw_set_grid_catalog(const char* dir, const char* names) {
     p = end + 1;
   }
 
-  s.strict = StrictSelection();
+  s.pairs.clear();
   s.catalog_dir = dir;
   s.catalog_ctx.reset(proj_context_create());
   if (!s.catalog_ctx) return -2;
@@ -1035,11 +973,10 @@ int pw_refresh_after_grid_write(void) {
   WrapperState& s = state();
   if (!s.ctx) return -1;
 
-  /* Drop the cached operation first: it is a PJ that predates the writes and
-     would otherwise keep running a pipeline built without the new grids, and
-     it must not outlive the context it belongs to. */
-  s.cached.op.reset();
-  s.strict = StrictSelection();
+  /* Drop the operations first: they predate the writes and would otherwise
+     keep running pipelines built without the new grids, and they must not
+     outlive the context they belong to. */
+  s.pairs.clear();
 
   /* Recreate the whole context so every PROJ-side cache (database grid info,
      network chunk cache, internal proj.db query cache) is dropped. Phase 0
@@ -1060,18 +997,20 @@ int pw_refresh_after_grid_write(void) {
 int pw_transform(const char* src, const char* dst, int allow_ballpark, double* x,
                  double* y, double* z) {
   if (!src || !dst || !x || !y) return 2;
-  return transform_point(src, dst, allow_ballpark != 0, x, y, z);
+  if (!state().ctx) return 3;
+  return transform_point(&pair_state(src, dst), allow_ballpark != 0, x, y, z);
 }
 
 int pw_transform_many(const char* src, const char* dst, int allow_ballpark,
                       double* xyz, int count) {
   if (!src || !dst || !xyz || count < 0) return -2;
+  if (!state().ctx) return -3;
 
+  PairState& pair = pair_state(src, dst);
   for (int i = 0; i < count; ++i) {
     double* point = xyz + static_cast<std::ptrdiff_t>(i) * 3;
     const int code =
-        transform_point(src, dst, allow_ballpark != 0, point, point + 1,
-                        point + 2);
+        transform_point(&pair, allow_ballpark != 0, point, point + 1, point + 2);
     if (code == 0) continue;
     /* Code 4 is the only failure produced by this point's coordinate; the
        others describe the CRS pair, so they keep their pw_transform meaning. */

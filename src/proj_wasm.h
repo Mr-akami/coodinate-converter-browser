@@ -7,7 +7,8 @@ extern "C" {
 
 /*
  * pw_init: create the PROJ context and point it at data_dir (search paths and
- * data_dir/proj.db). Returns 0 on success, 1 if the context cannot be created.
+ * data_dir/proj.db). Returns 0 on success, 1 if the context cannot be
+ * created, 2 if data_dir/proj.db cannot be opened.
  * Calling it again once a context exists is a no-op.
  */
 int pw_init(const char* data_dir);
@@ -18,9 +19,8 @@ int pw_init(const char* data_dir);
  *
  * x, y: input in JS axis order (lon,lat). Pass NaN to skip coordinate-based
  *       suggestion.
- * discard_missing: 0 enumerates the grids of the operation strict mode wants
- *       at the point (unmounted grids carry their file name as fullName);
- *       1 enumerates the union over the top non-ballpark candidates.
+ * These are the grids of the operation strict mode wants at the point.
+ * Unmounted ones carry their file name as fullName.
  *
  * Returns a heap string the caller frees with free(), or NULL on failure.
  * *out_status is 0 on success, or:
@@ -29,16 +29,17 @@ int pw_init(const char* data_dir);
  *   -3  no non-ballpark operation exists
  */
 char* pw_grids_needed(const char* src, const char* dst, double x, double y,
-                      int discard_missing, int* out_status);
+                      int* out_status);
 
 /*
- * pw_strict_check: 1 when the operation strict mode wants for (src,dst) at
- * the given coordinate can run with the mounted grids, 0 when it cannot (see
- * pw_last_missing), negative on error.
+ * pw_missing_grids: whether the operation strict mode wants can run with the
+ * mounted grids at each of count points of interleaved xyz (JS axis order).
+ * Pass count 0 to ask about the pair without a point.
  *
- * x, y: JS axis order (lon,lat). Pass NaN to skip coordinate-based selection.
+ * Returns 0 when it can everywhere, 5 at the first point where it cannot (see
+ * pw_last_missing), or pw_transform's code for a failure of the pair (2, 3, 6).
  */
-int pw_strict_check(const char* src, const char* dst, double x, double y);
+int pw_missing_grids(const char* src, const char* dst, const double* xyz, int count);
 
 /*
  * pw_set_grid_catalog: tell strict mode which grids can be fetched. names is a
@@ -58,7 +59,7 @@ int pw_set_grid_catalog(const char* dir, const char* names);
 const char* pw_last_missing(void);
 
 /*
- * pw_refresh_after_grid_write: drop the cached operation and recreate the PROJ
+ * pw_refresh_after_grid_write: drop the cached operations and recreate the PROJ
  * context so grid files written since pw_init become visible. Call once after
  * each batch of writes. Returns 0 on success, negative on error.
  */
@@ -66,7 +67,10 @@ int pw_refresh_after_grid_write(void);
 
 /*
  * pw_transform: transform (x,y,z) from src CRS to dst CRS in place.
- * x, y are in JS axis order (lon,lat) on both sides.
+ * x, y are in JS axis order (lon,lat) on both sides. src and dst are whatever
+ * cs2cs accepts, read the same way: an authority code, a name, WKT, PROJJSON or
+ * a PROJ string. With a vertical-only dst, x and y come back in the source CRS,
+ * or as lon,lat when the source is projected, which is what PROJ answers.
  *
  * allow_ballpark: 1 picks the best operation that can run with the grids
  *   currently on disk, including a ballpark operation. 0 (strict) requires the
@@ -94,6 +98,9 @@ int pw_transform(const char* src, const char* dst, int allow_ballpark,
  * failure that belongs to the CRS pair rather than to the point (-2, -3, -5,
  * -6).
  */
+int pw_transform_many(const char* src, const char* dst, int allow_ballpark,
+                      double* xyz, int count);
+
 /*
  * pw_describe: JSON describing the operation that a transform between src and
  * dst would use at (x,y): its name, its PROJ accuracy in metres (-1 when PROJ
@@ -124,9 +131,6 @@ char* pw_describe(const char* src, const char* dst, double x, double y,
  */
 char* pw_list_crs(double lon, double lat, int kinds, const char* authorities,
                   int* out_status);
-
-int pw_transform_many(const char* src, const char* dst, int allow_ballpark,
-                      double* xyz, int count);
 
 #ifdef __cplusplus
 }

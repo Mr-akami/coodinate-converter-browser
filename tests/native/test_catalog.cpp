@@ -74,11 +74,23 @@ void test_catalog_strict_selection() {
       missing.find("\"x\":940505.12") == std::string::npos) {
     PW_FAIL("pw_last_missing does not name the geoid at the point: " + missing);
   }
-  PW_CHECK_INT(pw_strict_check(FL_SRC, FL_DST, FL_POINT.x, FL_POINT.y), 0);
+  PW_CHECK_INT(pw_missing_grids(FL_SRC, FL_DST, &FL_POINT.x, 1), 5);
+
+  // A pair whose every candidate needs an unmounted grid cannot even be built;
+  // that is still a missing grid, not a bad CRS.
+  const fs::path egm96 = fs::path(pwtest::data_dir()) / "us_nga_egm96_15.tif";
+  fs::remove(egm96);
+  PW_CHECK_INT(pw_refresh_after_grid_write(), 0);
+  pwtest::Coord chatham{-177.15960923, -44.67266175, 122.0};
+  PW_CHECK_INT(pw_transform("EPSG:4979", "EPSG:5773", STRICT, &chatham.x, &chatham.y, &chatham.z), 5);
+  fs::create_symlink(fs::absolute(fs::path(PW_TEST_DATA_DIR) / "us_nga_egm96_15.tif"), egm96);
+  PW_CHECK_INT(pw_refresh_after_grid_write(), 0);
+  PW_CHECK_INT(pw_transform("EPSG:4979", "EPSG:5773", STRICT, &chatham.x, &chatham.y, &chatham.z), 0);
+  PW_CHECK_NEAR(chatham.z, 116.76212066, 1e-6);
 
   fs::create_symlink(fs::absolute(fs::path(PW_TEST_DATA_DIR) / FL_GEOID), geoid);
   PW_CHECK_INT(pw_refresh_after_grid_write(), 0);
-  PW_CHECK_INT(pw_strict_check(FL_SRC, FL_DST, FL_POINT.x, FL_POINT.y), 1);
+  PW_CHECK_INT(pw_missing_grids(FL_SRC, FL_DST, &FL_POINT.x, 1), 0);
   check_matches_reference("Florida once GEOID18 is mounted", FL_SRC, FL_POINT);
 }
 

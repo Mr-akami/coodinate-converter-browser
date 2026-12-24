@@ -6,6 +6,8 @@
  * no compiler between the two sides.
  */
 
+import type { MissingGridError } from './errors.js';
+
 /** A grid as the Manifest describes it. */
 export interface ManifestGrid {
   size: number;
@@ -108,10 +110,9 @@ export interface PairSpec {
  */
 export interface ProjModule {
   fs: EmscriptenFs;
-  gridsNeeded(
-    src: string, dst: string, x: number, y: number, discardMissing: number,
-  ): EnumeratedGrid[];
-  strictCheck(src: string, dst: string, x: number, y: number): number;
+  gridsNeeded(src: string, dst: string, x: number, y: number): EnumeratedGrid[];
+  /** The first refusal strict mode would give for a missing grid at any point of `xyz`, or null. */
+  missingGrids(src: string, dst: string, xyz: Float64Array): MissingGridError | null;
   /** Grids the Data Origin can supply; strict mode then wants what PROJ would run with all of them. */
   setGridCatalog(names: string[]): void;
   transform(

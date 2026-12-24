@@ -59,6 +59,7 @@ async function run() {
     const userDataDir = resolve(repoRoot, `.playwright/${ENGINE_NAME}`);
     const context = await engine.launchPersistentContext(userDataDir, {
       headless: true,
+      executablePath: process.env.BROWSER_PATH,
       ...(ENGINE_NAME === 'chromium' ? { args: ['--no-sandbox'] } : {}),
     });
 

@@ -7,8 +7,9 @@
  * this entry point is gone.
  */
 
-import { existsSync, readFileSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
 
 /*
@@ -168,10 +169,10 @@ withData('createProjNode', () => {
 
   it('refuses a ballpark answer by default, as the browser does', async () => {
     /*
-     * Even with the whole proj-data directory mounted there is no accurate
-     * operation between these two datums, so the answer would be a ballpark.
-     * The default refuses it here exactly as it does in the browser, which is
-     * the property that makes the two interchangeable.
+     * The accurate operation between these two datums needs tky2jgd.gsb,
+     * which proj-data does not carry. The default refuses it here exactly as
+     * it does in the browser, which is the property that makes the two
+     * interchangeable.
      */
     const proj = await createProjNode({ dataDir: DATA_DIR });
     try {
@@ -180,7 +181,8 @@ withData('createProjNode', () => {
         .then(() => null, (err: any) => err);
 
       expect(refusal?.name).toBe('MissingGridError');
-      expect(refusal?.reason).toBe('ballpark_only');
+      expect(refusal?.reason).toBe('missing_grid');
+      expect(refusal?.missingGrids).toMatchObject([{ fullName: 'tky2jgd.gsb', obtainable: false }]);
 
       const approximate = await proj.transform(
         'EPSG:4301', 'EPSG:6668', 139.7671, 35.6812, 0, { allowBallpark: true },
@@ -188,6 +190,30 @@ withData('createProjNode', () => {
       expect(approximate.x).toBeCloseTo(139.7638660290314, 9);
     } finally {
       proj.dispose();
+    }
+  }, 120_000);
+
+  it('reads a data directory named by a symlink', async () => {
+    const scratch = mkdtempSync(join(tmpdir(), 'proj-link-'));
+    const link = join(scratch, 'current');
+    symlinkSync(realpathSync(DATA_DIR), link);
+    const proj = await createProjNode({ dataDir: link, inProcess: true });
+    try {
+      const { z } = await proj.transform('EPSG:6667', 'EPSG:6697', 139.7671, 35.6812, 76);
+      expect(z).toBeCloseTo(39.3376352532, 6);
+    } finally {
+      proj.dispose();
+      rmSync(scratch, { recursive: true });
+    }
+  }, 120_000);
+
+  it('fails to start on a database PROJ cannot open', async () => {
+    const scratch = mkdtempSync(join(tmpdir(), 'proj-bad-'));
+    writeFileSync(join(scratch, 'proj.db'), 'not a database');
+    try {
+      await expect(createProjNode({ dataDir: scratch, inProcess: true })).rejects.toThrow(/pw_init/);
+    } finally {
+      rmSync(scratch, { recursive: true });
     }
   }, 120_000);
 

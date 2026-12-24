@@ -57,6 +57,19 @@ void test_axis_order_polar() {
   PW_CHECK_NEAR(z, 0.0, TOL_HEIGHT_M);
 }
 
+// The same for a 3D source, which takes the path that swaps axes itself. Value
+// from cs2cs, in easting,northing order.
+void test_axis_order_polar_from_3d() {
+  double x = 18.11940752;
+  double y = 69.59091826;
+  double z = 121.0;
+
+  PW_CHECK_INT(
+      pw_transform("EPSG:8399", "EPSG:32661", ALLOW_BALLPARK, &x, &y, &z), 0);
+  PW_CHECK_NEAR(x, 2711935.095, TOL_PROJECTED_M);
+  PW_CHECK_NEAR(y, -175672.2941, TOL_PROJECTED_M);
+}
+
 // tests/reference.csv "JP:GSIGEO2011 Tokyo Z=76". EPSG:6697 is a compound CRS.
 void test_axis_order_compound() {
   double x = 139.7671;
