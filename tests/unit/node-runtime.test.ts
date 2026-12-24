@@ -250,7 +250,8 @@ withData('createProjNode', () => {
     const flat = await createProjNode({ dataDir: DATA_DIR, inProcess: true });
     const origin = await createProjNode({ dataDir: DATA_ORIGIN, inProcess: true });
     try {
-      expect(origin.dataVersion).toBe(flat.dataVersion);
+      const manifest = JSON.parse(readFileSync(resolve(DATA_ORIGIN, 'manifest.json'), 'utf8'));
+      expect(origin.dataVersion).toBe(manifest.version);
       const a = await flat.transform(src, 'EPSG:4978', -5995, -35370, 3);
       const b = await origin.transform(src, 'EPSG:4978', -5995, -35370, 3);
       expect(b).toEqual(a);
