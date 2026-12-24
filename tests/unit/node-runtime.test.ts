@@ -7,9 +7,11 @@
  * this entry point is gone.
  */
 
+import { execFileSync } from 'node:child_process';
 import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { describe, expect, it } from 'vitest';
 
 /*
@@ -182,6 +184,7 @@ withData('createProjNode', () => {
 
       expect(refusal?.name).toBe('MissingGridError');
       expect(refusal?.reason).toBe('missing_grid');
+      expect(refusal?.point).toEqual({ x: 139.7671, y: 35.6812 });
       expect(refusal?.missingGrids).toMatchObject([{ fullName: 'tky2jgd.gsb', obtainable: false }]);
 
       const approximate = await proj.transform(
@@ -203,6 +206,25 @@ withData('createProjNode', () => {
       expect(z).toBeCloseTo(39.3376352532, 6);
     } finally {
       proj.dispose();
+      rmSync(scratch, { recursive: true });
+    }
+  }, 120_000);
+
+  it('lets a script finish without dispose, but not before its answers', () => {
+    const scratch = mkdtempSync(join(tmpdir(), 'proj-script-'));
+    const script = join(scratch, 'script.mjs');
+    writeFileSync(script, `
+      const { createProjNode } = await import(${JSON.stringify(pathToFileURL(resolve('dist/lib/node.js')).href)});
+      const proj = await createProjNode({ dataDir: ${JSON.stringify(DATA_DIR)} });
+      const { x } = await proj.transform('EPSG:4326', 'EPSG:6677', 139.7671, 35.6812);
+      console.log(x.toFixed(3));`);
+
+    try {
+      const out = execFileSync(process.execPath, [script], {
+        encoding: 'utf8', timeout: 60_000, stdio: ['ignore', 'pipe', 'ignore'],
+      });
+      expect(out.trim()).toBe('-5995.185');
+    } finally {
       rmSync(scratch, { recursive: true });
     }
   }, 120_000);

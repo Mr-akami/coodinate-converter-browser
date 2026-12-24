@@ -16,12 +16,10 @@
     "build:types": "tsc -p tsconfig.types.json"
   },
   "packageManager": "pnpm@9.15.0",
-  "dependencies": {
-    "@hono/node-server": "^1.13.7",
-    "hono": "^4.6.14"
-  },
   "devDependencies": {
+    "@hono/node-server": "^1.13.7",
     "@types/node": "^26.5.0",
+    "hono": "^4.6.14",
     "playwright": "^1.41.2",
     "tsx": "^4.19.2",
     "typescript": "^7.0.2",
@@ -54,11 +52,12 @@
   },
   "files": [
     "dist/lib/",
-    "types/",
+    "types/src/",
     "dist/proj_wasm.js",
     "dist/proj_wasm.wasm",
     "scripts/build-data-dist.mjs",
-    "README.md"
+    "README.md",
+    "THIRD_PARTY_NOTICES"
   ],
   "types": "./types/src/proj-runtime.d.ts"
 }

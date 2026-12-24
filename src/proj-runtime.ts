@@ -27,8 +27,7 @@ export {
 /*
  * Create a PROJ instance against a Data Origin: a plain static location that
  * serves
- *   GET <dataBaseUrl>/manifest                    (302 -> /v/<version>/manifest)
- *   GET <dataBaseUrl>/v/<version>/manifest        JSON
+ *   GET <dataBaseUrl>/manifest.json               the current Data Version
  *   GET <dataBaseUrl>/v/<version>/proj.db         sqlite db
  *   GET <dataBaseUrl>/v/<version>/grids/<name>    grid file
  *
@@ -37,9 +36,9 @@ export {
  * load the instance starts from the newest complete Data Version already
  * stored, so it works offline.
  *
- * `workerUrl` and `wasmUrl` default to files next to this module, which is
- * what a bundler resolves; pass them when the assets are served from
- * somewhere else.
+ * `workerUrl` defaults to the file next to this module. A bundler does not carry
+ * that file along, so an application that bundles this one copies dist/ to its
+ * static files and passes the worker's URL; the wasm module is found from there.
  */
 export async function createProj({
   dataBaseUrl = '/api/proj-data',
@@ -69,16 +68,14 @@ export async function createProj({
   try {
     ready = await rpc.request({
       type: 'init',
-      apiBaseUrl: dataBaseUrl,
+      // Resolved here because the worker would resolve it against its own script.
+      apiBaseUrl: new URL(dataBaseUrl, location.href).href.replace(/\/$/, ''),
       dataDirName,
       memfsPath,
       wasmUrl: wasmUrl ? new URL(wasmUrl, location.href).href : undefined,
-      // Resolved with a string the bundler cannot see through, so the
-      // Emscripten module stays an artifact fetched at runtime. Spelling the
-      // path literally here makes Vite inline the whole module as a data URL.
       moduleUrl: moduleUrl
         ? new URL(moduleUrl, location.href).href
-        : new URL(WASM_MODULE_PATH, import.meta.url).href,
+        : new URL(WASM_MODULE_PATH, resolvedWorkerUrl).href,
     }, { onProgress });
   } catch (err) {
     // A failed init leaves a worker nobody will ever talk to.

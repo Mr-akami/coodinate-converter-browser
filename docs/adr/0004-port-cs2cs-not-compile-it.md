@@ -40,5 +40,6 @@ when that gives an accurate operation, where cs2cs refuses the pair.
 
 One is not ours to fix. Some IGNF operations to NGF-IGN 1969 heights share a
 name and accuracy and differ only in the grid (RAF09, RAF18). PROJ's ranking
-leaves them tied, so the order depends on the C++ library's `std::sort`, and
-wasm and native builds may differ there by centimetres to decimetres.
+leaves them tied, so the order depends on the C++ library's `std::sort` and on
+which other operations are listed. The wasm build, and strict mode in any build,
+can differ from cs2cs there, by up to 0.7 m in the runs so far.

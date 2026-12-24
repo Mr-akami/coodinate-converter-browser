@@ -89,6 +89,8 @@ int main() {
       {"gdal_wkt1_prefix_drops_area_of_use",
        test_gdal_wkt1_prefix_drops_area_of_use},
       {"catalog_strict_selection", test_catalog_strict_selection},
+      {"catalog_strict_wants_the_grid_proj_retries_with",
+       test_catalog_strict_wants_the_grid_proj_retries_with},
   };
 
   return pwtest::run(cases, sizeof(cases) / sizeof(cases[0]));

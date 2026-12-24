@@ -712,7 +712,6 @@ export async function run() {
     proj = await createProj({
       dataBaseUrl: '/api/proj-data',
       dataDirName: 'proj-data',
-      wasmUrl: '/dist/proj_wasm.wasm',
     });
   } catch (e) {
     statusEl.textContent = `Init failed: ${e.message}`;

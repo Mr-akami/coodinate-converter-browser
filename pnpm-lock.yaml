@@ -7,17 +7,16 @@ settings:
 importers:
 
   .:
-    dependencies:
+    devDependencies:
       '@hono/node-server':
         specifier: ^1.13.7
         version: 1.19.14(hono@4.12.18)
-      hono:
-        specifier: ^4.6.14
-        version: 4.12.18
-    devDependencies:
       '@types/node':
         specifier: ^26.5.0
         version: 26.5.0
+      hono:
+        specifier: ^4.6.14
+        version: 4.12.18
       playwright:
         specifier: ^1.41.2
         version: 1.59.1

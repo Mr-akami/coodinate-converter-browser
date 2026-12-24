@@ -28,7 +28,7 @@ async function waitForServerReady() {
   for (let i = 0; i < maxAttempts; i++) {
     await new Promise(r => setTimeout(r, 500));
     try {
-      const res = await fetch(`http://127.0.0.1:${serverPort}/api/proj-data/manifest`, { redirect: 'manual' });
+      const res = await fetch(`http://127.0.0.1:${serverPort}/api/proj-data/manifest.json`, { redirect: 'manual' });
       // 302 redirect or 200 both indicate the server is ready.
       if (res.status === 200 || res.status === 302) {
         console.log(`Hono server ready on port ${serverPort}`);

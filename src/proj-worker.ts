@@ -38,7 +38,7 @@ async function handleInit(message: any) {
     store,
     lock: createWebLock(),
     fetchImpl,
-    manifestUrl: `${apiBaseUrl}/manifest`,
+    manifestUrl: `${apiBaseUrl}/manifest.json`,
     projDbUrlPattern: `${apiBaseUrl}/v/{version}/proj.db`,
     onProgress: (event) => postProgress(message.id, event),
   });

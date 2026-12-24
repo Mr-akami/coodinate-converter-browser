@@ -100,7 +100,6 @@ async function ensureProjDb(
   if (!response.ok || !response.body) {
     throw new Error(`proj.db fetch failed: ${response.status}`);
   }
-  const total = Number(response.headers.get('Content-Length') || 0);
 
   await writeVerifiedFile({
     store,
@@ -108,7 +107,7 @@ async function ensureProjDb(
     source: responseChunks(response),
     expected: manifest.projDb,
     onBytes: onProgress
-      ? (received) => onProgress({ stage: 'proj-db', bytes: received, total })
+      ? (received) => onProgress({ stage: 'proj-db', bytes: received, total: manifest.projDb.size })
       : undefined,
   });
 }

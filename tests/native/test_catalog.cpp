@@ -94,6 +94,32 @@ void test_catalog_strict_selection() {
   check_matches_reference("Florida once GEOID18 is mounted", FL_SRC, FL_POINT);
 }
 
+// AUSGeoid2020 has no data at this offshore point, so PROJ goes on to the
+// operation over AUSGeoid09. Strict has to ask for that grid too. Reference:
+// cs2cs with every grid on disk.
+void test_catalog_strict_wants_the_grid_proj_retries_with() {
+  const std::string catalog = std::string(PW_TEST_WORK_DIR) + "/catalog-retry";
+  const std::string names = "au_ga_AUSGeoid2020_20180201.tif\nau_ga_AUSGeoid09_V1.01.tif\n";
+  fs::remove_all(catalog);
+  PW_CHECK_INT(pw_set_grid_catalog(catalog.c_str(), names.c_str()), 0);
+  const fs::path retried = fs::path(pwtest::data_dir()) / "au_ga_AUSGeoid09_V1.01.tif";
+  fs::remove(retried);
+  PW_CHECK_INT(pw_refresh_after_grid_write(), 0);
+
+  const pwtest::Coord offshore{150.40267461614908, -11.628478617637498, 48.0};
+  pwtest::Coord point = offshore;
+  PW_CHECK_INT(pw_transform("EPSG:9464", "EPSG:10605", STRICT, &point.x, &point.y, &point.z), 5);
+  if (std::string(pw_last_missing()).find("au_ga_AUSGeoid09_V1.01.tif") == std::string::npos) {
+    PW_FAIL(std::string("the retried grid is not named: ") + pw_last_missing());
+  }
+
+  fs::create_symlink(fs::absolute(fs::path(PW_TEST_DATA_DIR) / retried.filename()), retried);
+  PW_CHECK_INT(pw_refresh_after_grid_write(), 0);
+  point = offshore;
+  PW_CHECK_INT(pw_transform("EPSG:9464", "EPSG:10605", STRICT, &point.x, &point.y, &point.z), 0);
+  PW_CHECK_NEAR(point.z, 116.03616017, 1e-6);
+}
+
 // GDALWKT1:3D:<def> is the CRS GDAL builds from GeoTIFF keys (WKT1, no area
 // of use) promoted to 3D. EPSG:3490 (California zone 1, ftUS) at a point south
 // of its area: PROJ picks a different NAD83(NSRS2007) -> WGS 84 operation for

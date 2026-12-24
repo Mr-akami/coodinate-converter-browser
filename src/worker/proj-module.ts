@@ -39,7 +39,8 @@ export async function createProjModule({
   const createModule = loaded.default || loaded;
 
   const Module: any = await createModule({
-    locateFile: (path: string) => (wasmUrl && path.endsWith('.wasm') ? wasmUrl : path),
+    // Left alone, Emscripten looks beside the worker script, not beside itself.
+    locateFile: (path: string) => wasmUrl ?? new URL(path, moduleUrl).href,
   });
 
   if (nodeDataDir) {

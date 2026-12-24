@@ -56,7 +56,17 @@ mkdir -p "${DEPS_SRC_DIR}"
 mkdir -p "${DEPS_INSTALL_DIR}/lib"
 mkdir -p "${DEPS_INSTALL_DIR}/include"
 
-SQLITE_VERSION="${SQLITE_VERSION:-3440200}"
+# Downloads FILE from URL unless present, and stops unless it has this SHA-256.
+fetch() {
+  local file="$1" url="$2" sha256="$3"
+  [[ -f "${file}" ]] || curl -fL -o "${file}" "${url}"
+  echo "${sha256}  ${file}" | sha256sum -c - >/dev/null || {
+    echo "${file} does not have the expected SHA-256; delete it and retry."
+    exit 1
+  }
+}
+
+SQLITE_VERSION="3440200"
 SQLITE_AMALGAMATION_DIR="${DEPS_SRC_DIR}/sqlite3_amalgamation"
 SQLITE_ZIP="sqlite-amalgamation-${SQLITE_VERSION}.zip"
 SQLITE_LIB="${DEPS_INSTALL_DIR}/lib/libsqlite3.a"
@@ -70,9 +80,8 @@ if [[ ! -f "${SQLITE_LIB}" || ! -f "${SQLITE_INC}" ]]; then
   echo "Building SQLite3 (amalgamation)..."
   mkdir -p "${SQLITE_AMALGAMATION_DIR}"
   pushd "${SQLITE_AMALGAMATION_DIR}" >/dev/null
-  if [[ ! -f "${SQLITE_ZIP}" ]]; then
-    curl -L -o "${SQLITE_ZIP}" "https://sqlite.org/2023/${SQLITE_ZIP}"
-  fi
+  fetch "${SQLITE_ZIP}" "https://sqlite.org/2023/${SQLITE_ZIP}" \
+    833be89b53b3be8b40a2e3d5fedb635080e3edb204957244f3d6987c2bb2345f
   unzip -qo "${SQLITE_ZIP}"
   mv "sqlite-amalgamation-${SQLITE_VERSION}"/* .
   rmdir "sqlite-amalgamation-${SQLITE_VERSION}"
@@ -99,9 +108,8 @@ if [[ "${WITH_ZLIB}" == "1" ]]; then
     ZLIB_DIR="${DEPS_SRC_DIR}/zlib-1.3.1"
     mkdir -p "${DEPS_SRC_DIR}"
     pushd "${DEPS_SRC_DIR}" >/dev/null
-    if [[ ! -f "v1.3.1.zip" ]]; then
-      curl -L -o "v1.3.1.zip" "https://github.com/madler/zlib/archive/refs/tags/v1.3.1.zip"
-    fi
+    fetch v1.3.1.zip "https://github.com/madler/zlib/archive/refs/tags/v1.3.1.zip" \
+      50b24b47bf19e1f35d2a21ff36d2a366638cdf958219a66f30ce0861201760e6
     unzip -qo v1.3.1.zip
     popd >/dev/null
 
@@ -148,9 +156,9 @@ if [[ "${WITH_TIFF}" == "1" ]]; then
     TIFF_VERSION="4.7.0"
     TIFF_DIR="${DEPS_SRC_DIR}/tiff-${TIFF_VERSION}"
     pushd "${DEPS_SRC_DIR}" >/dev/null
-    if [[ ! -f "tiff-${TIFF_VERSION}.tar.gz" ]]; then
-      curl -L -o "tiff-${TIFF_VERSION}.tar.gz" "https://download.osgeo.org/libtiff/tiff-${TIFF_VERSION}.tar.gz"
-    fi
+    fetch "tiff-${TIFF_VERSION}.tar.gz" \
+      "https://download.osgeo.org/libtiff/tiff-${TIFF_VERSION}.tar.gz" \
+      67160e3457365ab96c5b3286a0903aa6e78bdc44c4bc737d2e486bcecb6ba976
     tar -xzf "tiff-${TIFF_VERSION}.tar.gz"
     popd >/dev/null
 
