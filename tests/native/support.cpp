@@ -51,6 +51,18 @@ void prepare_data_dir() {
   }
 }
 
+bool has_custom_db() {
+  const std::unique_ptr<PJ_CONTEXT, PJ_CONTEXT* (*)(PJ_CONTEXT*)> ctx(proj_context_create(),
+                                                                      proj_context_destroy);
+  const std::string db = data_dir() + "/proj.db";
+  proj_context_set_database_path(ctx.get(), db.c_str(), nullptr, nullptr);
+  bool found = false;
+  PROJ_STRING_LIST authorities = proj_get_authorities_from_database(ctx.get());
+  for (PROJ_STRING_LIST it = authorities; it && *it; ++it) found |= std::string(*it) == "CZM";
+  proj_string_list_destroy(authorities);
+  return found;
+}
+
 void link_deferred_grid() {
   const fs::path link = fs::path(data_dir()) / DEFERRED_GRID;
   if (fs::exists(fs::symlink_status(link))) {

@@ -37,6 +37,7 @@ npm run test:native    # C++ wrapper, AddressSanitizer and UndefinedBehaviorSani
 npm run test:unit      # vitest, including the Node runtime
 npm run test:browser    # end-to-end against tests/reference.csv
 npm run test:parity    # wrapper and wasm against real cs2cs, random CRS pairs
+npm run test:smoke     # built package on a static server; BROWSER=firefox|webkit
 npm run typecheck
 ```
 
@@ -48,6 +49,10 @@ Run `test:parity` after any change to CRS handling; add `-- --lazy` for strict
 mode with grids arriving on demand. The fixed reference rows passed 335/335
 while one random point in four disagreed with cs2cs. `BROWSER_PATH` points the
 browser suite at an installed Chrome.
+
+`scripts/fetch-test-data.sh <dir>` makes a small public data set for machines
+without the full one; point `PROJ_TEST_DATA_DIR` at it. Native tests marked
+`needs_custom_db` are skipped there.
 
 ## Architecture
 
