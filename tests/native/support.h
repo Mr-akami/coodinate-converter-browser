@@ -17,6 +17,7 @@ struct Coord {
 
 const std::string& data_dir();
 void prepare_data_dir();
+bool has_custom_db();
 void link_deferred_grid();
 
 // Independent expectation for operation selection: a private PJ_CONTEXT over

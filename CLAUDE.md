@@ -37,6 +37,7 @@ npm run test:native    # C++ wrapper, AddressSanitizer and UndefinedBehaviorSani
 npm run test:unit      # vitest, including the Node runtime
 npm run test:browser    # end-to-end against tests/reference.csv
 npm run test:parity    # wrapper and wasm against real cs2cs, random CRS pairs
+npm run test:smoke     # built package on a static server; BROWSER=firefox|webkit
 npm run typecheck
 ```
 
@@ -48,6 +49,10 @@ Run `test:parity` after any change to CRS handling; add `-- --lazy` for strict
 mode with grids arriving on demand. The fixed reference rows passed 335/335
 while one random point in four disagreed with cs2cs. `BROWSER_PATH` points the
 browser suite at an installed Chrome.
+
+CI (`.github/workflows/ci.yml`) runs all but the browser suite, on public data
+from `scripts/fetch-test-data.sh`. Our customised `proj.db` is not public, so
+native tests marked `needs_custom_db` are skipped there; run them locally.
 
 ## Architecture
 

@@ -59,15 +59,15 @@ int main() {
        test_transform_many_reports_pair_level_failure},
       {"ballpark_only_pair", test_ballpark_only_pair},
       {"strict_transform_across_grid_arrival",
-       test_strict_transform_across_grid_arrival},
+       test_strict_transform_across_grid_arrival, true},
       {"geoid_applies_outside_declared_extent",
-       test_geoid_applies_outside_declared_extent},
+       test_geoid_applies_outside_declared_extent, true},
       {"vertical_only_source_round_trips",
        test_vertical_only_source_round_trips},
       {"describe_reports_operation", test_describe_reports_operation},
       {"list_crs_is_local_to_the_point", test_list_crs_is_local_to_the_point},
       {"list_crs_separates_vertical_from_horizontal",
-       test_list_crs_separates_vertical_from_horizontal},
+       test_list_crs_separates_vertical_from_horizontal, true},
       {"list_crs_filters_by_authority", test_list_crs_filters_by_authority},
       {"list_crs_carries_what_a_chooser_needs",
        test_list_crs_carries_what_a_chooser_needs},
@@ -93,5 +93,5 @@ int main() {
        test_catalog_strict_wants_the_grid_proj_retries_with},
   };
 
-  return pwtest::run(cases, sizeof(cases) / sizeof(cases[0]));
+  return pwtest::run(cases, sizeof(cases) / sizeof(cases[0]), pwtest::has_custom_db());
 }

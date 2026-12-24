@@ -46,9 +46,15 @@ void check_string_list(const char* file, int line, const char* label,
   }
 }
 
-int run(const TestCase* cases, std::size_t count) {
+int run(const TestCase* cases, std::size_t count, bool custom_db) {
   std::size_t failed = 0;
+  std::size_t skipped = 0;
   for (std::size_t i = 0; i < count; ++i) {
+    if (cases[i].needs_custom_db && !custom_db) {
+      ++skipped;
+      std::printf("skip %s (needs the customised proj.db)\n", cases[i].name);
+      continue;
+    }
     try {
       cases[i].fn();
       std::printf("ok   %s\n", cases[i].name);
@@ -58,7 +64,7 @@ int run(const TestCase* cases, std::size_t count) {
     }
     std::fflush(stdout);
   }
-  std::printf("%zu/%zu passed\n", count - failed, count);
+  std::printf("%zu/%zu passed, %zu skipped\n", count - failed - skipped, count - skipped, skipped);
   return failed == 0 ? 0 : 1;
 }
 

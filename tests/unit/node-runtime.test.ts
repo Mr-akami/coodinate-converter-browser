@@ -21,11 +21,15 @@ import { describe, expect, it } from 'vitest';
  */
 import { createProjNode, resolveDataDir } from '../../dist/lib/node.js';
 
-const DATA_DIR = resolve(import.meta.dirname, '../../third_party/sc-proj-data/proj');
+const DATA_DIR = resolve(
+  process.env.PROJ_TEST_DATA_DIR ?? resolve(import.meta.dirname, '../../third_party/sc-proj-data/proj'),
+);
 const BUILT = resolve(import.meta.dirname, '../../dist/lib/node.js');
 const WASM = resolve(import.meta.dirname, '../../dist/proj_wasm.js');
 
-const DATA_ORIGIN = resolve(import.meta.dirname, '../../data-dist');
+const DATA_ORIGIN = resolve(
+  process.env.PROJ_TEST_DATA_ORIGIN ?? resolve(import.meta.dirname, '../../data-dist'),
+);
 const ready = existsSync(resolve(DATA_DIR, 'proj.db')) && existsSync(WASM) && existsSync(BUILT);
 const withData = ready ? describe : describe.skip;
 
@@ -158,12 +162,10 @@ withData('createProjNode', () => {
 
       const vertical = await proj.listCrs(139.7671, 35.6812, {
         kinds: { horizontal: false, vertical: true },
-        authorities: ['EPSG', 'CZM'],
+        authorities: ['EPSG'],
       });
       expect(vertical.length).toBeGreaterThan(0);
       expect(vertical.every((crs) => crs.type === 'vertical')).toBe(true);
-      // The customised authority is where JGD2024 lives.
-      expect(vertical.map((crs) => crs.id)).toContain('CZM:JGD2024');
     } finally {
       proj.dispose();
     }
@@ -202,8 +204,8 @@ withData('createProjNode', () => {
     symlinkSync(realpathSync(DATA_DIR), link);
     const proj = await createProjNode({ dataDir: link, inProcess: true });
     try {
-      const { z } = await proj.transform('EPSG:6667', 'EPSG:6697', 139.7671, 35.6812, 76);
-      expect(z).toBeCloseTo(39.3376352532, 6);
+      const { z } = await proj.transform('EPSG:4979', 'EPSG:5773', -177.15960923, -44.67266175, 122);
+      expect(z).toBeCloseTo(116.7621206594, 6);
     } finally {
       proj.dispose();
       rmSync(scratch, { recursive: true });
@@ -246,14 +248,13 @@ withData('createProjNode', () => {
      * A geoid-backed height is the case that needs a grid, so it is the case
      * that shows grids/ is searched: without it the answer is ballpark only.
      */
-    const src = 'EPSG:6677+6695';
     const flat = await createProjNode({ dataDir: DATA_DIR, inProcess: true });
     const origin = await createProjNode({ dataDir: DATA_ORIGIN, inProcess: true });
     try {
       const manifest = JSON.parse(readFileSync(resolve(DATA_ORIGIN, 'manifest.json'), 'utf8'));
       expect(origin.dataVersion).toBe(manifest.version);
-      const a = await flat.transform(src, 'EPSG:4978', -5995, -35370, 3);
-      const b = await origin.transform(src, 'EPSG:4978', -5995, -35370, 3);
+      const a = await flat.transform('EPSG:4979', 'EPSG:5773', -177.15960923, -44.67266175, 122);
+      const b = await origin.transform('EPSG:4979', 'EPSG:5773', -177.15960923, -44.67266175, 122);
       expect(b).toEqual(a);
     } finally {
       flat.dispose();

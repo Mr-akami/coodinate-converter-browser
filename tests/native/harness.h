@@ -10,6 +10,8 @@ namespace pwtest {
 struct TestCase {
   const char* name;
   void (*fn)();
+  // Expects what only our customised proj.db holds, not the one PROJ builds.
+  bool needs_custom_db = false;
 };
 
 class CheckFailed : public std::runtime_error {
@@ -22,7 +24,7 @@ void check_string_list(const char* file, int line, const char* label,
                        std::vector<std::string> actual,
                        std::vector<std::string> expected);
 std::string format_double(double value);
-int run(const TestCase* cases, std::size_t count);
+int run(const TestCase* cases, std::size_t count, bool custom_db);
 
 }  // namespace pwtest
 

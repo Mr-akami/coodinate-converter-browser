@@ -242,6 +242,13 @@ class LazyGrids {
   std::string names_;
 };
 
+/* PROJ ranks the RAF09 and RAF18 operations to these heights equal, so which one
+   a build runs is chance (docs/adr/0004). */
+bool is_known_tie(const PROJ_CRS_INFO& crs) {
+  return std::strcmp(crs.auth_name, "IGNF") == 0 &&
+         (std::strstr(crs.code, "IGN69") || std::strstr(crs.name, "IGN 1969"));
+}
+
 bool close(double got, double want) {
   // cs2cs prints 12 decimals of a value parsed from 15.
   return std::fabs(got - want) <= 1e-9 * std::max(1.0, std::fabs(want));
@@ -280,6 +287,7 @@ int main(int argc, char** argv) {
   for (int i = 0; i < count; ++i) {
     const PROJ_CRS_INFO* c = list[i];
     if (!c->bbox_valid || c->deprecated || c->east_lon_degree < c->west_lon_degree) continue;
+    if (is_known_tie(*c)) continue;
     if (!std::isnan(near_lon) && (near_lon < c->west_lon_degree || near_lon > c->east_lon_degree ||
                                   near_lat < c->south_lat_degree || near_lat > c->north_lat_degree)) {
       continue;
